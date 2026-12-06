@@ -10,6 +10,7 @@ import ir.LlvmIrGenerator;
 import ir.LlvmPrinter;
 import opt.OptConfig;
 import opt.OptPipeline;
+import backend.mips.model.MipsModule;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -22,10 +23,10 @@ import java.util.List;
 public class Compiler {
     // 编译行为在此集中配置，不依赖命令行参数
     private static final boolean PRINT_BEFORE_AND_AFTER = false;
-    private static final boolean VERIFY_IR = false;
+    // IR 与 MIPS 结构校验总开关；正式编译保持 false，避免校验开销。
+    private static final boolean VERIFY = false;
 
     public static void main(String[] args) throws IOException {
-        System.setProperty("compiler.verify", Boolean.toString(VERIFY_IR));
         String source = Files.readString(Paths.get("testfile.txt"));
         Lexer lexer = new Lexer(source);
         Parser parser = new Parser(lexer);
@@ -45,19 +46,21 @@ public class Compiler {
             return;
         }
 
-        OptConfig optimization = new OptConfig();
+        OptConfig optimization = new OptConfig(VERIFY);
         IrModule beforeModule = new LlvmIrGenerator().generate(cst, semanticResult);
         LlvmPrinter printer = new LlvmPrinter();
         MipsGenerator mipsGenerator = new MipsGenerator();
         boolean dump = PRINT_BEFORE_AND_AFTER;
         boolean needBefore = dump || !OptConfig.ENABLE_OPTIMIZATION;
         String llvmBefore = needBefore ? printer.print(beforeModule) : null;
-        String mipsBefore = needBefore ? mipsGenerator.generate(beforeModule) : null;
+        MipsModule beforeMips = needBefore ? mipsGenerator.generate(beforeModule) : null;
+        String mipsBefore = needBefore ? beforeMips.render() : null;
 
         IrModule afterModule = OptPipeline.optimizeIr(beforeModule, optimization);
         String llvmAfter = printer.print(afterModule);
-        String mipsAfter = OptPipeline.optimizeMips(
+        MipsModule afterMips = OptPipeline.optimizeMips(
                 mipsGenerator.generate(afterModule), optimization);
+        String mipsAfter = afterMips.render();
         write("llvm_ir.txt", OptConfig.ENABLE_OPTIMIZATION ? llvmAfter : llvmBefore);
         write("mips.txt", OptConfig.ENABLE_OPTIMIZATION ? mipsAfter : mipsBefore);
         if (dump) {

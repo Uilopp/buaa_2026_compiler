@@ -16,8 +16,10 @@ Java 17 实现的 SysY 编译器：前端完成词法、语法和语义分析，
 
 ```bash
 javac -encoding UTF-8 -d build/classes Compiler.java \
-  frontend/*/*.java ir/*.java ir/model/*.java backend/mips/*.java \
-  opt/*.java opt/ir/*.java opt/ir/support/*.java opt/mips/*.java opt/mips/model/*.java
+  frontend/*/*.java ir/*.java ir/model/*.java \
+  backend/mips/*.java backend/mips/model/*.java \
+  opt/*.java opt/ir/*.java opt/ir/support/*.java \
+  opt/mips/*.java opt/mips/support/*.java
 ```
 
 在待编译程序所在目录放置 `testfile.txt`，然后运行：
@@ -32,4 +34,11 @@ java -cp <源码根目录>/build/classes Compiler
 
 优化开关集中在 `opt/OptConfig.java`，执行顺序由 `opt/OptPipeline.java` 管理。当前包括 Mem2Reg、GVN、LICM、内联、强度削减、窥孔优化和寄存器分配。
 
-MIPS 采用 `MipsModule / MipsFunction / MipsBasicBlock / MipsInstruction` 结构。后端文本在优化入口只解析一次，各 Pass 直接传递模块对象，结束后统一打印。IR 传播与 GVN 分别设置 8、4 轮预算，空 Pass 分组直接跳过；后续重点是收敛循环旋转的重复 CFG 扫描。
+MIPS 采用 `MipsModule / MipsFunction / MipsBasicBlock / MipsInstruction` 结构，指令操作数、数据区和栈帧均有类型化表示。生成器直接产出模块对象，各 Pass 通过共享 CFG 分析，最终由 `MipsPrinter` 统一打印。IR 传播与 GVN 分别设置 8、4 轮预算，空 Pass 分组直接跳过。
+
+IR 与 MIPS 校验由 `Compiler.java` 中的 `VERIFY` 统一控制，正式编译默认关闭。回归测试通过独立配置开启校验：
+
+```bash
+javac -encoding UTF-8 -cp build/classes -d build/classes tests/backend/MipsBackendRegression.java
+java -cp build/classes MipsBackendRegression
+```

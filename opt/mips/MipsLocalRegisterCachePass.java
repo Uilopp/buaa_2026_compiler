@@ -1,21 +1,18 @@
 package opt.mips;
 
+import backend.mips.model.*;
 import opt.OptConfig;
 import opt.OptPass;
-import opt.mips.model.MipsBasicBlock;
-import opt.mips.model.MipsFunction;
-import opt.mips.model.MipsInstruction;
-import opt.mips.model.MipsModule;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-// 基本块内缓存虚拟寄存器栈槽；结构中的标签和调用天然构成失效边界
+// 基本块内缓存虚拟寄存器栈槽；结构中的标签和调用天然构成失效边界。
 public final class MipsLocalRegisterCachePass implements OptPass<MipsModule> {
-    private final Map<String, String> registerToSlot = new HashMap<>();
-    private final Map<String, String> slotToRegister = new HashMap<>();
+    private final Map<Reg, StackSlot> registerToSlot = new HashMap<>();
+    private final Map<StackSlot, Reg> slotToRegister = new HashMap<>();
 
     @Override
     public String name() {
@@ -39,28 +36,28 @@ public final class MipsLocalRegisterCachePass implements OptPass<MipsModule> {
         clear();
         List<MipsInstruction> result = new ArrayList<>();
         for (MipsInstruction instruction : block.instructions()) {
-            String slot = instruction.directWordSlot();
-            if (instruction.opcode().equals("lw") && slot != null) {
-                String cached = slotToRegister.get(slot);
+            StackSlot slot = instruction.directWordSlot();
+            if (instruction.opcode() == MipsOpcode.LW && slot != null) {
+                Reg cached = slotToRegister.get(slot);
                 if (cached != null) {
-                    String destination = instruction.operands().get(0);
+                    Reg destination = instruction.reg(0);
                     if (!cached.equals(destination)) {
-                        result.add(new MipsInstruction("move", List.of(destination, cached)));
+                        result.add(MipsInstruction.of(MipsOpcode.MOVE, destination, cached));
                         invalidate(destination);
                     }
                 } else {
                     result.add(instruction);
-                    assign(instruction.operands().get(0), slot);
+                    assign(instruction.reg(0), slot);
                 }
-            } else if (instruction.opcode().equals("sw") && slot != null) {
-                String source = instruction.operands().get(0);
+            } else if (instruction.opcode() == MipsOpcode.SW && slot != null) {
+                Reg source = instruction.reg(0);
                 if (!source.equals(slotToRegister.get(slot))) {
                     result.add(instruction);
                     assign(source, slot);
                 }
             } else {
                 result.add(instruction);
-                for (String register : instruction.writeRegisters()) {
+                for (Reg register : instruction.writeRegisters()) {
                     invalidate(register);
                 }
                 if (instruction.isControlBoundary()) {
@@ -72,9 +69,9 @@ public final class MipsLocalRegisterCachePass implements OptPass<MipsModule> {
         return block.withInstructions(result);
     }
 
-    private void assign(String register, String slot) {
+    private void assign(Reg register, StackSlot slot) {
         invalidate(register);
-        String previous = slotToRegister.get(slot);
+        Reg previous = slotToRegister.get(slot);
         if (previous != null) {
             registerToSlot.remove(previous);
         }
@@ -82,8 +79,8 @@ public final class MipsLocalRegisterCachePass implements OptPass<MipsModule> {
         slotToRegister.put(slot, register);
     }
 
-    private void invalidate(String register) {
-        String oldSlot = registerToSlot.remove(register);
+    private void invalidate(Reg register) {
+        StackSlot oldSlot = registerToSlot.remove(register);
         if (oldSlot != null && register.equals(slotToRegister.get(oldSlot))) {
             slotToRegister.remove(oldSlot);
         }

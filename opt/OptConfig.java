@@ -5,6 +5,19 @@ import opt.ir.support.AnalysisManager;
 // 集中管理优化开关：修改这里的布尔值后重新编译即可生效
 public final class OptConfig {
     private final AnalysisManager analyses = new AnalysisManager();
+    private final boolean verify;
+
+    public OptConfig() {
+        this(false);
+    }
+
+    public OptConfig(boolean verify) {
+        this.verify = verify;
+    }
+
+    public boolean verify() {
+        return verify;
+    }
 
     public AnalysisManager analyses() {
         return analyses;
@@ -12,9 +25,6 @@ public final class OptConfig {
 
     // 总开关：关闭后禁用下面所有优化
     public static final boolean ENABLE_OPTIMIZATION = true;
-
-    // IR 校验开关由 Compiler.java 集中设置
-    public static final boolean VERIFY_IR = Boolean.getBoolean("compiler.verify");
 
     // 不动点优化预算；达到上限时保留最近一次合法 IR
     public static final int IR_PROPAGATE_MAX_ROUNDS = 8;

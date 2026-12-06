@@ -1,11 +1,8 @@
 package opt.mips;
 
+import backend.mips.model.*;
 import opt.OptConfig;
 import opt.OptPass;
-import opt.mips.model.MipsBasicBlock;
-import opt.mips.model.MipsFunction;
-import opt.mips.model.MipsInstruction;
-import opt.mips.model.MipsModule;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -15,7 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-// 基本块内寄存器别名传播，删除临时寄存器上的死 move
+// 基本块内寄存器别名传播，删除临时寄存器上的死 move。
 public final class MipsMovePropagationPass implements OptPass<MipsModule> {
     @Override
     public String name() {
@@ -50,15 +47,16 @@ public final class MipsMovePropagationPass implements OptPass<MipsModule> {
     }
 
     private List<MipsInstruction> optimizeSegment(List<MipsInstruction> segment) {
-        Map<String, String> aliases = new HashMap<>();
+        Map<Reg, Reg> aliases = new HashMap<>();
         List<MipsInstruction> forwarded = new ArrayList<>();
         for (MipsInstruction instruction : segment) {
-            if (instruction.opcode().equals("move")) {
-                String source = resolve(instruction.operands().get(1), aliases);
-                String destination = instruction.operands().get(0);
+            if (instruction.opcode() == MipsOpcode.MOVE) {
+                Reg source = resolve(instruction.reg(1), aliases);
+                Reg destination = instruction.reg(0);
                 invalidate(destination, aliases);
                 if (!destination.equals(source)) {
-                    forwarded.add(new MipsInstruction("move", List.of(destination, source)));
+                    forwarded.add(new MipsInstruction(MipsOpcode.MOVE,
+                            List.of(destination, source), instruction.frameRole()));
                     if (isScratch(destination)) {
                         aliases.put(destination, source);
                     }
@@ -67,7 +65,7 @@ public final class MipsMovePropagationPass implements OptPass<MipsModule> {
             }
             MipsInstruction rewritten = rewriteReads(instruction, aliases);
             forwarded.add(rewritten);
-            for (String write : rewritten.writeRegisters()) {
+            for (Reg write : rewritten.writeRegisters()) {
                 invalidate(write, aliases);
             }
         }
@@ -76,16 +74,16 @@ public final class MipsMovePropagationPass implements OptPass<MipsModule> {
 
     private List<MipsInstruction> removeDeadMoves(List<MipsInstruction> input) {
         List<MipsInstruction> result = new ArrayList<>();
-        Set<String> live = new HashSet<>();
+        Set<Reg> live = new HashSet<>();
         for (int i = input.size() - 1; i >= 0; i--) {
             MipsInstruction instruction = input.get(i);
-            if (instruction.opcode().equals("move") && isScratch(instruction.operands().get(0))
-                    && !live.contains(instruction.operands().get(0))) {
+            if (instruction.opcode() == MipsOpcode.MOVE && isScratch(instruction.reg(0))
+                    && !live.contains(instruction.reg(0))) {
                 continue;
             }
             result.add(instruction);
             instruction.writeRegisters().forEach(live::remove);
-            for (String read : instruction.readRegisters()) {
+            for (Reg read : instruction.readRegisters()) {
                 if (isScratch(read)) {
                     live.add(read);
                 }
@@ -95,44 +93,35 @@ public final class MipsMovePropagationPass implements OptPass<MipsModule> {
         return result;
     }
 
-    private MipsInstruction rewriteReads(MipsInstruction instruction, Map<String, String> aliases) {
+    private MipsInstruction rewriteReads(MipsInstruction instruction, Map<Reg, Reg> aliases) {
         MipsInstruction result = instruction;
         for (int index : instruction.readOperandIndices()) {
-            String operand = instruction.operands().get(index);
-            if (!MipsInstruction.baseRegister(operand).isEmpty()) {
-                result = result.withOperand(index, resolveAddress(operand, aliases));
-            } else {
-                result = result.withOperand(index, resolve(operand, aliases));
+            MipsOperand operand = instruction.operand(index);
+            if (operand instanceof MemRef memory) {
+                result = result.withOperand(index,
+                        new MemRef(resolve(memory.base(), aliases), memory.offset()));
+            } else if (operand instanceof Reg register) {
+                result = result.withOperand(index, resolve(register, aliases));
             }
         }
         return result;
     }
 
-    private String resolve(String value, Map<String, String> aliases) {
-        String current = value;
-        Set<String> visited = new HashSet<>();
+    private Reg resolve(Reg value, Map<Reg, Reg> aliases) {
+        Reg current = value;
+        Set<Reg> visited = new HashSet<>();
         while (aliases.containsKey(current) && visited.add(current)) {
             current = aliases.get(current);
         }
         return current;
     }
 
-    private String resolveAddress(String value, Map<String, String> aliases) {
-        int left = value.lastIndexOf('(');
-        int right = value.lastIndexOf(')');
-        if (left < 0 || right != value.length() - 1) {
-            return value;
-        }
-        String base = value.substring(left + 1, right);
-        return value.substring(0, left + 1) + resolve(base, aliases) + ")";
-    }
-
-    private void invalidate(String register, Map<String, String> aliases) {
+    private void invalidate(Reg register, Map<Reg, Reg> aliases) {
         aliases.remove(register);
         aliases.entrySet().removeIf(entry -> entry.getValue().equals(register));
     }
 
-    private boolean isScratch(String register) {
-        return register.matches("\\$t[0-2]");
+    private boolean isScratch(Reg register) {
+        return register.name().matches("\\$t[0-2]");
     }
 }

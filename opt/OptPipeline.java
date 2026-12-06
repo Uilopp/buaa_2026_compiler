@@ -29,8 +29,8 @@ import opt.mips.MipsLoopRotationPass;
 import opt.mips.MipsLoopUnrollPass;
 import opt.mips.MipsMovePropagationPass;
 import opt.mips.MipsPeepholePass;
-import opt.mips.model.MipsAssembly;
-import opt.mips.model.MipsModule;
+import backend.mips.MipsVerifier;
+import backend.mips.model.MipsModule;
 
 // 集中注册 Pass；内存 IR 变换先于 Mem2Reg，SSA 优化统一位于其后
 public final class OptPipeline {
@@ -38,7 +38,7 @@ public final class OptPipeline {
     }
 
     public static IrModule optimizeIr(IrModule input, OptConfig config) {
-        if (OptConfig.VERIFY_IR) {
+        if (config.verify()) {
             IrVerifier.verify(input);
         }
 
@@ -167,8 +167,10 @@ public final class OptPipeline {
         return result;
     }
 
-    public static String optimizeMips(String input, OptConfig config) {
-        MipsModule module = MipsAssembly.parse(input);
+    public static MipsModule optimizeMips(MipsModule input, OptConfig config) {
+        if (config.verify()) {
+            MipsVerifier.verify(input);
+        }
         PassManager<MipsModule> manager = new PassManager<>();
         if (config.enabled(OptFlag.MIPS_LOOP_ROTATION)) {
             manager.add(new MipsLoopRotationPass());
@@ -202,6 +204,6 @@ public final class OptPipeline {
         if (config.enabled(OptFlag.MIPS_PEEPHOLE)) {
             manager.add(new MipsPeepholePass());
         }
-        return manager.run(module, config).render();
+        return manager.run(input, config);
     }
 }

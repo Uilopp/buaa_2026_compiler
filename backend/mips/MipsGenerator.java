@@ -1,5 +1,6 @@
 package backend.mips;
 
+import backend.mips.model.*;
 import ir.model.*;
 
 import java.util.ArrayList;
@@ -10,7 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-// 朴素的 LLVM IR 到 MIPS 后端 虚拟寄存器全部栈化 物理寄存器按指令使用
+// 朴素的 LLVM IR 到 MIPS 后端：虚拟寄存器全部栈化，直接生成类型化机器模块。
 public final class MipsGenerator {
     private static final class Frame {
         private final Map<IrRegister, Integer> registerOffsets = new HashMap<>();
@@ -20,58 +21,48 @@ public final class MipsGenerator {
         private int savedRaOffset;
     }
 
-    private StringBuilder output;
     private IrFunction function;
     private Frame frame;
+    private List<MipsInstruction> instructions;
     private final Map<IrRegister, IrCompare> fusedBranchComparisons = new HashMap<>();
 
-    public String generate(IrModule module) {
-        output = new StringBuilder();
-        output.append(".data\n");
+    public MipsModule generate(IrModule module) {
+        List<MipsData> data = new ArrayList<>();
         for (IrGlobalVariable global : module.globals()) {
-            printGlobal(global);
+            lowerGlobal(global, data);
         }
-        output.append("\n.text\n    j main\n");
+        List<MipsInstruction> prelude = new ArrayList<>();
+        prelude.add(MipsInstruction.of(MipsOpcode.J, new LabelRef("main")));
+        List<MipsFunction> functions = new ArrayList<>();
         for (IrFunction irFunction : module.functions()) {
-            printFunction(irFunction);
+            functions.add(lowerFunction(irFunction));
         }
-        return output.toString();
+        return new MipsModule(data, prelude, functions);
     }
 
-    // 数据区输出
-    private void printGlobal(IrGlobalVariable global) {
+    private void lowerGlobal(IrGlobalVariable global, List<MipsData> data) {
         if (alignmentOf(global.valueType()) == 4) {
-            output.append(".align 2\n");
+            data.add(MipsData.align(2));
         }
-        output.append(global.name()).append(":\n");
+        data.add(MipsData.label(global.name()));
         int size = sizeOf(global.valueType());
         if (global.isZeroInitialized()) {
-            output.append("    .space ").append(size).append('\n');
+            data.add(MipsData.space(size));
             return;
         }
-        if (!global.valueType().isArray()) {
-            IrConstant value = global.initializer().get(0);
-            output.append("    ").append(directive(value.type())).append(' ')
-                    .append(value.value()).append('\n');
-            return;
-        }
-        output.append("    ").append(directive(global.valueType().elementType())).append(' ');
-        List<IrConstant> values = global.initializer();
-        for (int i = 0; i < values.size(); i++) {
-            if (i > 0) {
-                output.append(", ");
-            }
-            output.append(values.get(i).value());
-        }
-        output.append('\n');
+        List<Integer> values = global.initializer().stream().map(IrConstant::value).toList();
+        boolean word = global.valueType().isArray()
+                ? global.valueType().elementType() == IrType.I32
+                : global.initializer().get(0).type() == IrType.I32;
+        data.add(word ? MipsData.words(values) : MipsData.bytes(values));
     }
 
-    // 函数与栈帧
-    private void printFunction(IrFunction irFunction) {
+    private MipsFunction lowerFunction(IrFunction irFunction) {
         function = lowerPhis(irFunction);
         selectFusedBranchComparisons();
         frame = buildFrame(function);
-        output.append('\n').append(function.name()).append(":\n");
+
+        instructions = new ArrayList<>();
         if (frame.frameSize > 0) {
             appendAddImmediate("$sp", "$sp", -frame.frameSize);
         }
@@ -81,14 +72,14 @@ public final class MipsGenerator {
         if (frame.savedFpOffset >= 0) {
             appendStore("$fp", frame.savedFpOffset, "$sp");
         }
-        output.append("    move $fp, $sp\n");
+        emit(MipsOpcode.MOVE, MipsInstruction.FrameRole.PROLOGUE, Reg.FP, Reg.SP);
 
         List<IrRegister> parameters = function.parameters();
-        String[] argumentRegisters = {"$a0", "$a1", "$a2", "$a3"};
+        Reg[] argumentRegisters = {Reg.A0, Reg.A1, Reg.A2, Reg.A3};
         for (int i = 0; i < parameters.size(); i++) {
             int target = frame.registerOffsets.get(parameters.get(i));
             if (i < 4) {
-                appendStore(argumentRegisters[i], target, "$fp");
+                appendStore(argumentRegisters[i].name(), target, "$fp");
             } else {
                 int source = frame.frameSize + (i - 4) * 4;
                 appendLoad("$t0", source, "$fp");
@@ -96,15 +87,32 @@ public final class MipsGenerator {
             }
         }
 
+        List<MipsBasicBlock> blocks = new ArrayList<>();
+        blocks.add(new MipsBasicBlock(function.name(), instructions));
         for (IrBasicBlock block : layoutBlocks(function)) {
-            output.append(blockLabel(block.label())).append(":\n");
+            instructions = new ArrayList<>();
             for (IrInstruction instruction : block.instructions()) {
-                printInstruction(instruction);
+                lowerInstruction(instruction);
             }
+            blocks.add(new MipsBasicBlock(blockLabel(block.label()), instructions));
         }
+        MipsFunction result = new MipsFunction(function.name(), blocks, frameInfo(frame));
         fusedBranchComparisons.clear();
         function = null;
         frame = null;
+        instructions = null;
+        return result;
+    }
+
+    private FrameInfo frameInfo(Frame frame) {
+        Map<String, StackSlot> registers = new HashMap<>();
+        frame.registerOffsets.forEach((register, offset) ->
+                registers.put(register.name(), new StackSlot(offset)));
+        Map<String, StackSlot> allocas = new HashMap<>();
+        frame.allocaOffsets.forEach((alloca, offset) ->
+                allocas.put(alloca.result().name(), new StackSlot(offset)));
+        return new FrameInfo(frame.frameSize, frame.savedFpOffset, frame.savedRaOffset,
+                registers, allocas);
     }
 
     private void selectFusedBranchComparisons() {
@@ -135,7 +143,6 @@ public final class MipsGenerator {
         }
     }
 
-    // 优先把跳转目标放在下一位置，为后续消除无条件跳转创造落点
     private List<IrBasicBlock> layoutBlocks(IrFunction function) {
         Map<String, IrBasicBlock> byLabel = new HashMap<>();
         for (IrBasicBlock block : function.basicBlocks()) {
@@ -172,7 +179,6 @@ public final class MipsGenerator {
     private record PendingCopy(IrRegister destination, IrValue source) {
     }
 
-    // Phi 在前驱末端降为并行 Move；循环复制先用临时寄存器保存旧值
     private IrFunction lowerPhis(IrFunction source) {
         Map<String, List<PendingCopy>> insertions = new LinkedHashMap<>();
         for (IrBasicBlock block : source.basicBlocks()) {
@@ -237,58 +243,56 @@ public final class MipsGenerator {
         return result;
     }
 
-    // 指令翻译
-    private void printInstruction(IrInstruction instruction) {
+    private void lowerInstruction(IrInstruction instruction) {
         if (instruction instanceof IrAlloca alloca) {
             int offset = frame.allocaOffsets.get(alloca);
             appendAddImmediate("$t0", "$fp", offset);
             storeRegister(alloca.result(), "$t0");
         } else if (instruction instanceof IrLoad load) {
-            loadOperand(load.pointer(), "$t0");
-            output.append("    ").append(isWord(load.result().type()) ? "lw" : "lbu")
-                    .append(" $t1, 0($t0)\n");
-            storeRegister(load.result(), "$t1");
+            loadOperand(load.pointer(), Reg.T0);
+            emit(isWord(load.result().type()) ? MipsOpcode.LW : MipsOpcode.LBU,
+                    Reg.T1, new MemRef(Reg.T0, 0));
+            storeRegister(load.result(), Reg.T1);
         } else if (instruction instanceof IrStore store) {
-            loadOperand(store.value(), "$t0");
-            loadOperand(store.pointer(), "$t1");
-            output.append("    ").append(isWord(store.value().type()) ? "sw" : "sb")
-                    .append(" $t0, 0($t1)\n");
+            loadOperand(store.value(), Reg.T0);
+            loadOperand(store.pointer(), Reg.T1);
+            emit(isWord(store.value().type()) ? MipsOpcode.SW : MipsOpcode.SB,
+                    Reg.T0, new MemRef(Reg.T1, 0));
         } else if (instruction instanceof IrBinary binary) {
-            printBinary(binary);
+            lowerBinary(binary);
         } else if (instruction instanceof IrCompare compare) {
             if (!fusedBranchComparisons.containsKey(compare.result())) {
-                printCompare(compare);
+                lowerCompare(compare);
             }
         } else if (instruction instanceof IrCast cast) {
-            printCast(cast);
+            lowerCast(cast);
         } else if (instruction instanceof IrGep gep) {
-            printGep(gep);
+            lowerGep(gep);
         } else if (instruction instanceof IrCall call) {
-            printCall(call);
+            lowerCall(call);
         } else if (instruction instanceof IrMove move) {
-            loadOperand(move.value(), "$t0");
-            storeRegister(move.result(), "$t0");
+            loadOperand(move.value(), Reg.T0);
+            storeRegister(move.result(), Reg.T0);
         } else if (instruction instanceof IrBranch branch) {
             IrCompare compare = fusedBranchComparisons.get(branch.condition());
             if (compare != null) {
-                printCompareBranch(compare, branch.trueLabel(), branch.falseLabel());
+                lowerCompareBranch(compare, branch.trueLabel(), branch.falseLabel());
             } else {
-                loadOperand(branch.condition(), "$t0");
-                output.append("    bne $t0, $zero, ").append(blockLabel(branch.trueLabel()))
-                        .append('\n');
-                output.append("    j ").append(blockLabel(branch.falseLabel())).append('\n');
+                loadOperand(branch.condition(), Reg.T0);
+                emit(MipsOpcode.BNE, Reg.T0, Reg.ZERO, blockRef(branch.trueLabel()));
+                emit(MipsOpcode.J, blockRef(branch.falseLabel()));
             }
         } else if (instruction instanceof IrJump jump) {
-            output.append("    j ").append(blockLabel(jump.targetLabel())).append('\n');
+            emit(MipsOpcode.J, blockRef(jump.targetLabel()));
         } else if (instruction instanceof IrReturn ret) {
-            printReturn(ret);
+            lowerReturn(ret);
         } else {
             throw new UnsupportedOperationException(
                     "未知 MIPS 输入指令 " + instruction.getClass().getSimpleName());
         }
     }
 
-    private void printCompareBranch(IrCompare compare, String trueLabel, String falseLabel) {
+    private void lowerCompareBranch(IrCompare compare, String trueLabel, String falseLabel) {
         IrValue left = compare.left();
         IrValue right = compare.right();
         String predicate = compare.predicate();
@@ -297,40 +301,43 @@ public final class MipsGenerator {
             left = right;
             right = constant;
         }
-        loadOperand(left, "$t0");
+        loadOperand(left, Reg.T0);
         if (predicate.equals("eq") || predicate.equals("ne")) {
-            String rightRegister = "$t1";
+            Reg rightRegister = Reg.T1;
             if (right instanceof IrConstant constant && constant.value() == 0) {
-                rightRegister = "$zero";
+                rightRegister = Reg.ZERO;
             } else {
-                loadOperand(right, "$t1");
+                loadOperand(right, Reg.T1);
             }
-            output.append(predicate.equals("eq") ? "    beq " : "    bne ")
-                    .append("$t0, ").append(rightRegister).append(", ")
-                    .append(blockLabel(trueLabel)).append('\n');
+            emit(predicate.equals("eq") ? MipsOpcode.BEQ : MipsOpcode.BNE,
+                    Reg.T0, rightRegister, blockRef(trueLabel));
         } else {
-            loadOperand(right, "$t1");
+            loadOperand(right, Reg.T1);
             boolean unsigned = left.type() == IrType.I8;
             switch (predicate) {
-                case "slt", "ult" -> output.append(unsigned ? "    sltu " : "    slt ")
-                        .append("$t2, $t0, $t1\n    bne $t2, $zero, ")
-                        .append(blockLabel(trueLabel)).append('\n');
-                case "sgt", "ugt" -> output.append(unsigned ? "    sltu " : "    slt ")
-                        .append("$t2, $t1, $t0\n    bne $t2, $zero, ")
-                        .append(blockLabel(trueLabel)).append('\n');
-                case "sle", "ule" -> output.append(unsigned ? "    sltu " : "    slt ")
-                        .append("$t2, $t1, $t0\n    beq $t2, $zero, ")
-                        .append(blockLabel(trueLabel)).append('\n');
-                case "sge", "uge" -> output.append(unsigned ? "    sltu " : "    slt ")
-                        .append("$t2, $t0, $t1\n    beq $t2, $zero, ")
-                        .append(blockLabel(trueLabel)).append('\n');
+                case "slt", "ult" -> {
+                    emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT, Reg.T2, Reg.T0, Reg.T1);
+                    emit(MipsOpcode.BNE, Reg.T2, Reg.ZERO, blockRef(trueLabel));
+                }
+                case "sgt", "ugt" -> {
+                    emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT, Reg.T2, Reg.T1, Reg.T0);
+                    emit(MipsOpcode.BNE, Reg.T2, Reg.ZERO, blockRef(trueLabel));
+                }
+                case "sle", "ule" -> {
+                    emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT, Reg.T2, Reg.T1, Reg.T0);
+                    emit(MipsOpcode.BEQ, Reg.T2, Reg.ZERO, blockRef(trueLabel));
+                }
+                case "sge", "uge" -> {
+                    emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT, Reg.T2, Reg.T0, Reg.T1);
+                    emit(MipsOpcode.BEQ, Reg.T2, Reg.ZERO, blockRef(trueLabel));
+                }
                 default -> throw new UnsupportedOperationException("未知比较 " + predicate);
             }
         }
-        output.append("    j ").append(blockLabel(falseLabel)).append('\n');
+        emit(MipsOpcode.J, blockRef(falseLabel));
     }
 
-    private void printBinary(IrBinary binary) {
+    private void lowerBinary(IrBinary binary) {
         IrValue left = binary.left();
         IrValue right = binary.right();
         if (left instanceof IrConstant && !(right instanceof IrConstant)
@@ -339,72 +346,87 @@ public final class MipsGenerator {
             left = right;
             right = binary.left();
         }
-        loadOperand(left, "$t0");
+        loadOperand(left, Reg.T0);
         if (right instanceof IrConstant constant) {
             long negated = -(long) constant.value();
             switch (binary.opcode()) {
                 case "add" -> {
                     if (fitsImmediate(constant.value())) {
-                        output.append("    addiu $t2, $t0, ").append(constant.value()).append('\n');
+                        emit(MipsOpcode.ADDIU, Reg.T2, Reg.T0, new Imm(constant.value()));
                     } else {
-                        loadOperand(right, "$t1");
-                        printRegularBinary(binary.opcode());
+                        loadOperand(right, Reg.T1);
+                        lowerRegularBinary(binary.opcode());
                     }
                 }
                 case "sub" -> {
                     if (negated >= Short.MIN_VALUE && negated <= Short.MAX_VALUE) {
-                        output.append("    addiu $t2, $t0, ").append(negated).append('\n');
+                        emit(MipsOpcode.ADDIU, Reg.T2, Reg.T0, new Imm((int) negated));
                     } else {
-                        loadOperand(right, "$t1");
-                        printRegularBinary(binary.opcode());
+                        loadOperand(right, Reg.T1);
+                        lowerRegularBinary(binary.opcode());
                     }
                 }
-                case "shl" -> output.append("    sll $t2, $t0, ")
-                        .append(constant.value()).append('\n');
-                case "lshr" -> output.append("    srl $t2, $t0, ")
-                        .append(constant.value()).append('\n');
-                case "ashr" -> output.append("    sra $t2, $t0, ")
-                        .append(constant.value()).append('\n');
+                case "shl" -> emit(MipsOpcode.SLL, Reg.T2, Reg.T0, new Imm(constant.value()));
+                case "lshr" -> emit(MipsOpcode.SRL, Reg.T2, Reg.T0, new Imm(constant.value()));
+                case "ashr" -> emit(MipsOpcode.SRA, Reg.T2, Reg.T0, new Imm(constant.value()));
                 case "and" -> {
                     if (constant.value() >= 0 && constant.value() <= 0xffff) {
-                        output.append("    andi $t2, $t0, ").append(constant.value()).append('\n');
+                        emit(MipsOpcode.ANDI, Reg.T2, Reg.T0, new Imm(constant.value()));
                     } else {
-                        loadOperand(right, "$t1");
-                        printRegularBinary(binary.opcode());
+                        loadOperand(right, Reg.T1);
+                        lowerRegularBinary(binary.opcode());
                     }
                 }
                 default -> {
-                    loadOperand(right, "$t1");
-                    printRegularBinary(binary.opcode());
+                    loadOperand(right, Reg.T1);
+                    lowerRegularBinary(binary.opcode());
                 }
             }
         } else {
-            loadOperand(right, "$t1");
-            printRegularBinary(binary.opcode());
+            loadOperand(right, Reg.T1);
+            lowerRegularBinary(binary.opcode());
         }
         if (binary.result().type() == IrType.I8) {
-            output.append("    andi $t2, $t2, 0xff\n");
+            emit(MipsOpcode.ANDI, Reg.T2, Reg.T2, new Imm(0xff));
         }
-        storeRegister(binary.result(), "$t2");
+        storeRegister(binary.result(), Reg.T2);
     }
 
-    private void printRegularBinary(String opcode) {
+    private void lowerRegularBinary(String opcode) {
         switch (opcode) {
-            case "add" -> output.append("    addu $t2, $t0, $t1\n");
-            case "sub" -> output.append("    subu $t2, $t0, $t1\n");
-            case "mul" -> output.append("    mult $t0, $t1\n    mflo $t2\n");
-            case "mulhu" -> output.append("    multu $t0, $t1\n    mfhi $t2\n");
-            case "sdiv" -> output.append("    div $t0, $t1\n    mflo $t2\n");
-            case "srem" -> output.append("    div $t0, $t1\n    mfhi $t2\n");
-            case "udiv" -> output.append("    divu $t0, $t1\n    mflo $t2\n");
-            case "urem" -> output.append("    divu $t0, $t1\n    mfhi $t2\n");
-            case "and" -> output.append("    and $t2, $t0, $t1\n");
-            case "xor" -> output.append("    xor $t2, $t0, $t1\n");
+            case "add" -> emit(MipsOpcode.ADDU, Reg.T2, Reg.T0, Reg.T1);
+            case "sub" -> emit(MipsOpcode.SUBU, Reg.T2, Reg.T0, Reg.T1);
+            case "mul" -> {
+                emit(MipsOpcode.MULT, Reg.T0, Reg.T1);
+                emit(MipsOpcode.MFLO, Reg.T2);
+            }
+            case "mulhu" -> {
+                emit(MipsOpcode.MULTU, Reg.T0, Reg.T1);
+                emit(MipsOpcode.MFHI, Reg.T2);
+            }
+            case "sdiv" -> {
+                emit(MipsOpcode.DIV, Reg.T0, Reg.T1);
+                emit(MipsOpcode.MFLO, Reg.T2);
+            }
+            case "srem" -> {
+                emit(MipsOpcode.DIV, Reg.T0, Reg.T1);
+                emit(MipsOpcode.MFHI, Reg.T2);
+            }
+            case "udiv" -> {
+                emit(MipsOpcode.DIVU, Reg.T0, Reg.T1);
+                emit(MipsOpcode.MFLO, Reg.T2);
+            }
+            case "urem" -> {
+                emit(MipsOpcode.DIVU, Reg.T0, Reg.T1);
+                emit(MipsOpcode.MFHI, Reg.T2);
+            }
+            case "and" -> emit(MipsOpcode.AND, Reg.T2, Reg.T0, Reg.T1);
+            case "xor" -> emit(MipsOpcode.XOR, Reg.T2, Reg.T0, Reg.T1);
             default -> throw new UnsupportedOperationException("未知二元运算 " + opcode);
         }
     }
 
-    private void printCompare(IrCompare compare) {
+    private void lowerCompare(IrCompare compare) {
         IrValue left = compare.left();
         IrValue right = compare.right();
         String predicate = compare.predicate();
@@ -413,62 +435,62 @@ public final class MipsGenerator {
             left = right;
             right = constant;
         }
-        loadOperand(left, "$t0");
+        loadOperand(left, Reg.T0);
         boolean zeroCompare = (predicate.equals("eq") || predicate.equals("ne"))
                 && right instanceof IrConstant constant && constant.value() == 0;
         if (!zeroCompare) {
-            loadOperand(right, "$t1");
+            loadOperand(right, Reg.T1);
         }
         boolean unsigned = left.type() == IrType.I8;
         switch (predicate) {
             case "eq" -> {
                 if (zeroCompare) {
-                    output.append("    sltiu $t2, $t0, 1\n");
+                    emit(MipsOpcode.SLTIU, Reg.T2, Reg.T0, new Imm(1));
                 } else {
-                    output.append("    xor $t2, $t0, $t1\n    sltiu $t2, $t2, 1\n");
+                    emit(MipsOpcode.XOR, Reg.T2, Reg.T0, Reg.T1);
+                    emit(MipsOpcode.SLTIU, Reg.T2, Reg.T2, new Imm(1));
                 }
             }
             case "ne" -> {
                 if (zeroCompare) {
-                    output.append("    sltu $t2, $zero, $t0\n");
+                    emit(MipsOpcode.SLTU, Reg.T2, Reg.ZERO, Reg.T0);
                 } else {
-                    output.append("    xor $t2, $t0, $t1\n    sltu $t2, $zero, $t2\n");
+                    emit(MipsOpcode.XOR, Reg.T2, Reg.T0, Reg.T1);
+                    emit(MipsOpcode.SLTU, Reg.T2, Reg.ZERO, Reg.T2);
                 }
             }
-            case "slt", "ult" -> output.append("    ")
-                    .append(unsigned ? "sltu" : "slt").append(" $t2, $t0, $t1\n");
-            case "sgt", "ugt" -> output.append("    ")
-                    .append(unsigned ? "sltu" : "slt").append(" $t2, $t1, $t0\n");
+            case "slt", "ult" -> emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT,
+                    Reg.T2, Reg.T0, Reg.T1);
+            case "sgt", "ugt" -> emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT,
+                    Reg.T2, Reg.T1, Reg.T0);
             case "sle", "ule" -> {
-                output.append("    ").append(unsigned ? "sltu" : "slt")
-                        .append(" $t2, $t1, $t0\n");
-                output.append("    xori $t2, $t2, 1\n");
+                emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT, Reg.T2, Reg.T1, Reg.T0);
+                emit(MipsOpcode.XORI, Reg.T2, Reg.T2, new Imm(1));
             }
             case "sge", "uge" -> {
-                output.append("    ").append(unsigned ? "sltu" : "slt")
-                        .append(" $t2, $t0, $t1\n");
-                output.append("    xori $t2, $t2, 1\n");
+                emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT, Reg.T2, Reg.T0, Reg.T1);
+                emit(MipsOpcode.XORI, Reg.T2, Reg.T2, new Imm(1));
             }
             default -> throw new UnsupportedOperationException("未知比较 " + predicate);
         }
-        storeRegister(compare.result(), "$t2");
+        storeRegister(compare.result(), Reg.T2);
     }
 
-    private void printCast(IrCast cast) {
-        loadOperand(cast.value(), "$t0");
+    private void lowerCast(IrCast cast) {
+        loadOperand(cast.value(), Reg.T0);
         if (cast.targetType() == IrType.I8) {
-            output.append("    andi $t2, $t0, 0xff\n");
+            emit(MipsOpcode.ANDI, Reg.T2, Reg.T0, new Imm(0xff));
         } else if (cast.targetType() == IrType.I1 && cast.opcode().equals("trunc")) {
-            output.append("    andi $t2, $t0, 1\n");
+            emit(MipsOpcode.ANDI, Reg.T2, Reg.T0, new Imm(1));
         } else if (cast.value().type() == IrType.I8) {
-            output.append("    andi $t2, $t0, 0xff\n");
+            emit(MipsOpcode.ANDI, Reg.T2, Reg.T0, new Imm(0xff));
         } else {
-            output.append("    move $t2, $t0\n");
+            emit(MipsOpcode.MOVE, Reg.T2, Reg.T0);
         }
-        storeRegister(cast.result(), "$t2");
+        storeRegister(cast.result(), Reg.T2);
     }
 
-    private void printGep(IrGep gep) {
+    private void lowerGep(IrGep gep) {
         IrType sourceType = gep.sourceType();
         IrType elementType = sourceType.isArray() ? sourceType.elementType() : sourceType;
         int indexPosition = sourceType.isArray() ? 1 : 0;
@@ -478,47 +500,49 @@ public final class MipsGenerator {
                 throw new UnsupportedOperationException("数组 GEP 的第一个下标必须为 0");
             }
         }
-        loadOperand(gep.pointer(), "$t0");
+        loadOperand(gep.pointer(), Reg.T0);
         IrValue index = gep.indices().get(indexPosition);
         int elementSize = sizeOf(elementType);
         if (index instanceof IrConstant constant) {
             appendAddImmediate("$t2", "$t0", constant.value() * elementSize);
         } else {
-            loadOperand(index, "$t1");
+            loadOperand(index, Reg.T1);
             if (elementSize == 4) {
-                output.append("    sll $t1, $t1, 2\n");
+                emit(MipsOpcode.SLL, Reg.T1, Reg.T1, new Imm(2));
             } else if (elementSize != 1) {
-                output.append("    li $t2, ").append(elementSize).append('\n');
-                output.append("    mult $t1, $t2\n    mflo $t1\n");
+                emit(MipsOpcode.LI, Reg.T2, new Imm(elementSize));
+                emit(MipsOpcode.MULT, Reg.T1, Reg.T2);
+                emit(MipsOpcode.MFLO, Reg.T1);
             }
-            output.append("    addu $t2, $t0, $t1\n");
+            emit(MipsOpcode.ADDU, Reg.T2, Reg.T0, Reg.T1);
         }
-        storeRegister(gep.result(), "$t2");
+        storeRegister(gep.result(), Reg.T2);
     }
 
-    private void printCall(IrCall call) {
-        String[] argumentRegisters = {"$a0", "$a1", "$a2", "$a3"};
+    private void lowerCall(IrCall call) {
+        Reg[] argumentRegisters = {Reg.A0, Reg.A1, Reg.A2, Reg.A3};
         List<IrValue> arguments = call.arguments();
         for (int i = 0; i < arguments.size(); i++) {
             if (i < 4) {
                 loadOperand(arguments.get(i), argumentRegisters[i]);
             } else {
-                loadOperand(arguments.get(i), "$t0");
-                appendStore("$t0", (i - 4) * 4, "$fp");
+                loadOperand(arguments.get(i), Reg.T0);
+                appendStore(Reg.T0, (i - 4) * 4, Reg.FP);
             }
         }
 
         Integer syscall = runtimeSyscall(call.functionName());
         if (syscall != null) {
-            output.append("    li $v0, ").append(syscall).append("\n    syscall\n");
+            emit(MipsOpcode.LI, Reg.V0, new Imm(syscall));
+            emit(MipsOpcode.SYSCALL);
         } else {
-            output.append("    jal ").append(call.functionName()).append('\n');
+            emit(MipsOpcode.JAL, new LabelRef(call.functionName()));
         }
         if (call.result() != null) {
             if (call.result().type() == IrType.I8) {
-                output.append("    andi $v0, $v0, 0xff\n");
+                emit(MipsOpcode.ANDI, Reg.V0, Reg.V0, new Imm(0xff));
             }
-            storeRegister(call.result(), "$v0"); // save v0
+            storeRegister(call.result(), Reg.V0);
         }
     }
 
@@ -534,49 +558,58 @@ public final class MipsGenerator {
         };
     }
 
-    private void printReturn(IrReturn ret) {
+    private void lowerReturn(IrReturn ret) {
         if (ret.value() != null) {
-            loadOperand(ret.value(), "$v0");
+            loadOperand(ret.value(), Reg.V0);
         }
         if (function.name().equals("main")) {
-            output.append("    li $v0, 10\n    syscall\n");
+            emit(MipsOpcode.LI, Reg.V0, new Imm(10));
+            emit(MipsOpcode.SYSCALL);
             return;
         }
-        output.append("    move $sp, $fp\n");
+        emit(MipsOpcode.MOVE, MipsInstruction.FrameRole.EPILOGUE, Reg.SP, Reg.FP);
         if (frame.savedRaOffset >= 0) {
-            appendLoad("$ra", frame.savedRaOffset, "$sp");
+            appendLoad(Reg.RA, frame.savedRaOffset, Reg.SP);
         }
         if (frame.savedFpOffset >= 0) {
-            appendLoad("$fp", frame.savedFpOffset, "$sp");
+            appendLoad(Reg.FP, frame.savedFpOffset, Reg.SP);
         }
         if (frame.frameSize > 0) {
-            appendAddImmediate("$sp", "$sp", frame.frameSize);
+            appendAddImmediate(Reg.SP, Reg.SP, frame.frameSize);
         }
-        output.append("    jr $ra\n");
+        emit(MipsOpcode.JR, Reg.RA);
     }
 
     private void loadOperand(IrValue value, String target) {
+        loadOperand(value, new Reg(target));
+    }
+
+    private void loadOperand(IrValue value, Reg target) {
         if (value instanceof IrConstant constant) {
-            output.append("    li ").append(target).append(", ").append(constant.value()).append('\n');
+            emit(MipsOpcode.LI, target, new Imm(constant.value()));
         } else if (value instanceof IrRegister register) {
             Integer offset = frame.registerOffsets.get(register);
             if (offset == null) {
                 throw new IllegalStateException("虚拟寄存器没有栈槽 " + register.name());
             }
-            appendLoad(target, offset, "$fp");
+            appendLoad(target, offset, Reg.FP);
         } else if (value instanceof IrGlobalVariable global) {
-            output.append("    la ").append(target).append(", ").append(global.name()).append('\n');
+            emit(MipsOpcode.LA, target, new LabelRef(global.name()));
         } else {
             throw new UnsupportedOperationException("未知操作数 " + value.getClass().getSimpleName());
         }
     }
 
     private void storeRegister(IrRegister register, String source) {
+        storeRegister(register, new Reg(source));
+    }
+
+    private void storeRegister(IrRegister register, Reg source) {
         Integer offset = frame.registerOffsets.get(register);
         if (offset == null) {
             throw new IllegalStateException("结果寄存器没有栈槽 " + register.name());
         }
-        appendStore(source, offset, "$fp");
+        appendStore(source, offset, Reg.FP);
     }
 
     private boolean fitsImmediate(int value) {
@@ -584,40 +617,55 @@ public final class MipsGenerator {
     }
 
     private void appendAddImmediate(String destination, String base, int offset) {
+        appendAddImmediate(new Reg(destination), new Reg(base), offset);
+    }
+
+    private void appendAddImmediate(Reg destination, Reg base, int offset) {
         if (fitsImmediate(offset)) {
-            output.append("    addiu ").append(destination).append(", ")
-                    .append(base).append(", ").append(offset).append('\n');
+            emit(MipsOpcode.ADDIU, destination, base, new Imm(offset));
             return;
         }
-        String temporary = destination.equals(base) ? "$t9" : destination;
-        output.append("    li ").append(temporary).append(", ").append(offset).append('\n');
-        output.append("    addu ").append(destination).append(", ").append(base)
-                .append(", ").append(temporary).append('\n');
+        Reg temporary = destination.equals(base) ? Reg.T9 : destination;
+        emit(MipsOpcode.LI, temporary, new Imm(offset));
+        emit(MipsOpcode.ADDU, destination, base, temporary);
     }
 
     private void appendLoad(String target, int offset, String base) {
+        appendLoad(new Reg(target), offset, new Reg(base));
+    }
+
+    private void appendLoad(Reg target, int offset, Reg base) {
         if (fitsImmediate(offset)) {
-            output.append("    lw ").append(target).append(", ").append(offset)
-                    .append('(').append(base).append(")\n");
+            emit(MipsOpcode.LW, target, new MemRef(base, offset));
             return;
         }
-        output.append("    li $t9, ").append(offset).append('\n');
-        output.append("    addu $t9, ").append(base).append(", $t9\n");
-        output.append("    lw ").append(target).append(", 0($t9)\n");
+        emit(MipsOpcode.LI, Reg.T9, new Imm(offset));
+        emit(MipsOpcode.ADDU, Reg.T9, base, Reg.T9);
+        emit(MipsOpcode.LW, target, new MemRef(Reg.T9, 0));
     }
 
     private void appendStore(String source, int offset, String base) {
-        if (fitsImmediate(offset)) {
-            output.append("    sw ").append(source).append(", ").append(offset)
-                    .append('(').append(base).append(")\n");
-            return;
-        }
-        output.append("    li $t9, ").append(offset).append('\n');
-        output.append("    addu $t9, ").append(base).append(", $t9\n");
-        output.append("    sw ").append(source).append(", 0($t9)\n");
+        appendStore(new Reg(source), offset, new Reg(base));
     }
 
-    // 栈帧分配
+    private void appendStore(Reg source, int offset, Reg base) {
+        if (fitsImmediate(offset)) {
+            emit(MipsOpcode.SW, source, new MemRef(base, offset));
+            return;
+        }
+        emit(MipsOpcode.LI, Reg.T9, new Imm(offset));
+        emit(MipsOpcode.ADDU, Reg.T9, base, Reg.T9);
+        emit(MipsOpcode.SW, source, new MemRef(Reg.T9, 0));
+    }
+
+    private void emit(MipsOpcode opcode, MipsOperand... operands) {
+        instructions.add(MipsInstruction.of(opcode, operands));
+    }
+
+    private void emit(MipsOpcode opcode, MipsInstruction.FrameRole role, MipsOperand... operands) {
+        instructions.add(MipsInstruction.of(opcode, role, operands));
+    }
+
     private Frame buildFrame(IrFunction function) {
         Frame result = new Frame();
         int maximumArguments = 0;
@@ -692,11 +740,11 @@ public final class MipsGenerator {
         return (value + alignment - 1) / alignment * alignment;
     }
 
-    private String directive(IrType type) {
-        return type == IrType.I32 ? ".word" : ".byte";
-    }
-
     private String blockLabel(String label) {
         return function.name() + "__" + label;
+    }
+
+    private LabelRef blockRef(String label) {
+        return new LabelRef(blockLabel(label));
     }
 }

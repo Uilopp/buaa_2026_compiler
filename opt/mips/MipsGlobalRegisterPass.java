@@ -1,25 +1,24 @@
 package opt.mips;
 
+import backend.mips.model.*;
 import opt.OptConfig;
 import opt.OptPass;
-import opt.mips.model.MipsBasicBlock;
-import opt.mips.model.MipsFunction;
-import opt.mips.model.MipsInstruction;
-import opt.mips.model.MipsModule;
+import opt.mips.support.MipsCfg;
 
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-// 将高频虚拟栈槽提升到被调用者保存寄存器，入口保存并在返回点恢复
+// 将高频虚拟栈槽提升到被调用者保存寄存器，入口保存并在返回点恢复。
 public final class MipsGlobalRegisterPass implements OptPass<MipsModule> {
-    private static final String[] REGISTERS = {"$s0", "$s1", "$s2", "$s3", "$s4", "$s5", "$s6", "$s7"};
+    private static final Reg[] REGISTERS = {
+            Reg.S0, Reg.S1, Reg.S2, Reg.S3, Reg.S4, Reg.S5, Reg.S6, Reg.S7
+    };
 
     @Override
     public String name() {
@@ -36,13 +35,13 @@ public final class MipsGlobalRegisterPass implements OptPass<MipsModule> {
     }
 
     private MipsFunction transformFunction(MipsFunction function) {
-        Set<String> excluded = callArgumentSlots(function);
-        Map<String, Integer> scores = scoreSlots(function, excluded);
-        List<Map.Entry<String, Integer>> candidates = new ArrayList<>(scores.entrySet());
-        candidates.sort(Map.Entry.<String, Integer>comparingByValue(Comparator.reverseOrder())
-                .thenComparing(Map.Entry.comparingByKey()));
-        Map<String, String> allocation = new LinkedHashMap<>();
-        for (Map.Entry<String, Integer> candidate : candidates) {
+        Set<StackSlot> excluded = callArgumentSlots(function);
+        Map<StackSlot, Integer> scores = scoreSlots(function, excluded);
+        List<Map.Entry<StackSlot, Integer>> candidates = new ArrayList<>(scores.entrySet());
+        candidates.sort(Map.Entry.<StackSlot, Integer>comparingByValue(Comparator.reverseOrder())
+                .thenComparing(Map.Entry.comparingByKey(Comparator.comparing((StackSlot slot) -> slot.address().format()))));
+        Map<StackSlot, Reg> allocation = new LinkedHashMap<>();
+        for (Map.Entry<StackSlot, Integer> candidate : candidates) {
             if (allocation.size() >= REGISTERS.length || candidate.getValue() < 5) {
                 break;
             }
@@ -55,31 +54,29 @@ public final class MipsGlobalRegisterPass implements OptPass<MipsModule> {
         for (MipsBasicBlock block : function.blocks()) {
             List<MipsInstruction> result = new ArrayList<>();
             for (MipsInstruction instruction : block.instructions()) {
-                if (isMove(instruction, "$fp", "$sp")) {
+                if (instruction.frameRole() == MipsInstruction.FrameRole.PROLOGUE) {
                     result.add(instruction);
                     if (!main) {
                         appendSavedRegisters(result, allocation, false);
                     }
                     continue;
                 }
-                if (isMove(instruction, "$sp", "$fp") && !main) {
+                if (instruction.frameRole() == MipsInstruction.FrameRole.EPILOGUE && !main) {
                     appendSavedRegisters(result, allocation, true);
                     result.add(instruction);
                     continue;
                 }
-                String register = allocation.get(instruction.directWordSlot());
+                Reg register = allocation.get(instruction.directWordSlot());
                 if (register == null) {
                     result.add(instruction);
                     continue;
                 }
-                if (instruction.opcode().equals("lw")) {
-                    if (!instruction.operands().get(0).equals(register)) {
-                        result.add(new MipsInstruction("move",
-                                List.of(instruction.operands().get(0), register)));
+                if (instruction.opcode() == MipsOpcode.LW) {
+                    if (!instruction.reg(0).equals(register)) {
+                        result.add(MipsInstruction.of(MipsOpcode.MOVE, instruction.reg(0), register));
                     }
-                } else if (!instruction.operands().get(0).equals(register)) {
-                    result.add(new MipsInstruction("move",
-                            List.of(register, instruction.operands().get(0))));
+                } else if (!instruction.reg(0).equals(register)) {
+                    result.add(MipsInstruction.of(MipsOpcode.MOVE, register, instruction.reg(0)));
                 }
             }
             blocks.add(block.withInstructions(result));
@@ -87,33 +84,28 @@ public final class MipsGlobalRegisterPass implements OptPass<MipsModule> {
         return function.withBlocks(blocks);
     }
 
-    private boolean isMove(MipsInstruction instruction, String destination, String source) {
-        return instruction.opcode().equals("move")
-                && instruction.operands().equals(List.of(destination, source));
-    }
-
     private void appendSavedRegisters(List<MipsInstruction> output,
-                                      Map<String, String> allocation, boolean load) {
-        for (Map.Entry<String, String> entry : allocation.entrySet()) {
-            if (!entry.getValue().startsWith("$t")) {
-                output.add(new MipsInstruction(load ? "lw" : "sw",
-                        List.of(entry.getValue(), entry.getKey())));
+                                      Map<StackSlot, Reg> allocation, boolean load) {
+        for (Map.Entry<StackSlot, Reg> entry : allocation.entrySet()) {
+            if (!entry.getValue().name().startsWith("$t")) {
+                output.add(MipsInstruction.of(load ? MipsOpcode.LW : MipsOpcode.SW,
+                        entry.getValue(), entry.getKey().address()));
             }
         }
     }
 
-    private void extendCallFreeAllocation(MipsFunction function, Map<String, Integer> scores,
-                                          Set<String> excluded, Map<String, String> allocation) {
-        String[] available = {"$t3", "$t4", "$t5", "$t6", "$t7", "$t8"};
-        Map<String, Integer> slotBlocks = new HashMap<>();
-        Set<String> multipleBlocks = new HashSet<>();
+    private void extendCallFreeAllocation(MipsFunction function, Map<StackSlot, Integer> scores,
+                                          Set<StackSlot> excluded, Map<StackSlot, Reg> allocation) {
+        Reg[] available = {Reg.T3, Reg.T4, Reg.T5, Reg.T6, Reg.T7, Reg.T8};
+        Map<StackSlot, Integer> slotBlocks = new HashMap<>();
+        Set<StackSlot> multipleBlocks = new HashSet<>();
         Set<Integer> callBlocks = new HashSet<>();
         for (int block = 0; block < function.blocks().size(); block++) {
             for (MipsInstruction instruction : function.blocks().get(block).instructions()) {
-                if (instruction.opcode().equals("jal")) {
+                if (instruction.opcode() == MipsOpcode.JAL) {
                     callBlocks.add(block);
                 }
-                String slot = instruction.directWordSlot();
+                StackSlot slot = instruction.directWordSlot();
                 if (slot == null || excluded.contains(slot)) {
                     continue;
                 }
@@ -127,18 +119,18 @@ public final class MipsGlobalRegisterPass implements OptPass<MipsModule> {
             if (callBlocks.contains(currentBlock)) {
                 continue;
             }
-            List<Map.Entry<String, Integer>> candidates = new ArrayList<>();
-            for (Map.Entry<String, Integer> entry : slotBlocks.entrySet()) {
-                String slot = entry.getKey();
-                if (entry.getValue() == currentBlock && !multipleBlocks.contains(slot)
-                        && !allocation.containsKey(slot) && scores.getOrDefault(slot, 0) >= 5) {
-                    candidates.add(Map.entry(slot, scores.get(slot)));
+            List<Map.Entry<StackSlot, Integer>> candidates = new ArrayList<>();
+            for (Map.Entry<StackSlot, Integer> entry : slotBlocks.entrySet()) {
+                if (entry.getValue() == currentBlock && !multipleBlocks.contains(entry.getKey())
+                        && !allocation.containsKey(entry.getKey())
+                        && scores.getOrDefault(entry.getKey(), 0) >= 5) {
+                    candidates.add(Map.entry(entry.getKey(), scores.get(entry.getKey())));
                 }
             }
-            candidates.sort(Map.Entry.<String, Integer>comparingByValue(Comparator.reverseOrder())
-                    .thenComparing(Map.Entry.comparingByKey()));
+            candidates.sort(Map.Entry.<StackSlot, Integer>comparingByValue(Comparator.reverseOrder())
+                    .thenComparing(Map.Entry.comparingByKey(Comparator.comparing((StackSlot slot) -> slot.address().format()))));
             int assigned = 0;
-            for (Map.Entry<String, Integer> candidate : candidates) {
+            for (Map.Entry<StackSlot, Integer> candidate : candidates) {
                 if (assigned >= available.length) {
                     break;
                 }
@@ -147,12 +139,12 @@ public final class MipsGlobalRegisterPass implements OptPass<MipsModule> {
         }
     }
 
-    private Map<String, Integer> scoreSlots(MipsFunction function, Set<String> excluded) {
-        Map<MipsInstruction, Integer> loopDepths = loopDepths(function);
-        Map<String, Integer> scores = new HashMap<>();
+    private Map<StackSlot, Integer> scoreSlots(MipsFunction function, Set<StackSlot> excluded) {
+        Map<MipsInstruction, Integer> loopDepths = new MipsCfg(function).loopDepths();
+        Map<StackSlot, Integer> scores = new HashMap<>();
         for (MipsBasicBlock block : function.blocks()) {
             for (MipsInstruction instruction : block.instructions()) {
-                String slot = instruction.directWordSlot();
+                StackSlot slot = instruction.directWordSlot();
                 if (slot == null || excluded.contains(slot)) {
                     continue;
                 }
@@ -164,43 +156,18 @@ public final class MipsGlobalRegisterPass implements OptPass<MipsModule> {
         return scores;
     }
 
-    private Map<MipsInstruction, Integer> loopDepths(MipsFunction function) {
-        List<MipsInstruction> flat = new ArrayList<>();
-        Map<String, Integer> labels = new HashMap<>();
+    private Set<StackSlot> callArgumentSlots(MipsFunction function) {
+        Set<StackSlot> result = new HashSet<>();
         for (MipsBasicBlock block : function.blocks()) {
-            labels.put(block.label(), flat.size());
-            flat.addAll(block.instructions());
-        }
-        Map<MipsInstruction, Integer> depths = new IdentityHashMap<>();
-        for (int i = 0; i < flat.size(); i++) {
-            MipsInstruction instruction = flat.get(i);
-            boolean branch = instruction.opcode().equals("bne") || instruction.opcode().equals("beq");
-            if (!instruction.opcode().equals("j") && !branch) {
-                continue;
-            }
-            Integer target = labels.get(instruction.operands().get(branch ? 2 : 0));
-            if (target == null || target >= i) {
-                continue;
-            }
-            for (int current = target; current <= i; current++) {
-                depths.merge(flat.get(current), 1, Integer::sum);
-            }
-        }
-        return depths;
-    }
-
-    private Set<String> callArgumentSlots(MipsFunction function) {
-        Set<String> result = new HashSet<>();
-        for (MipsBasicBlock block : function.blocks()) {
-            Set<String> recent = new HashSet<>();
+            Set<StackSlot> recent = new HashSet<>();
             for (MipsInstruction instruction : block.instructions()) {
-                if (instruction.opcode().equals("jal")) {
+                if (instruction.opcode() == MipsOpcode.JAL) {
                     result.addAll(recent);
                     recent.clear();
                     continue;
                 }
-                String slot = instruction.directWordSlot();
-                if (slot != null && instruction.opcode().equals("sw")) {
+                StackSlot slot = instruction.directWordSlot();
+                if (slot != null && instruction.opcode() == MipsOpcode.SW) {
                     recent.add(slot);
                 }
             }

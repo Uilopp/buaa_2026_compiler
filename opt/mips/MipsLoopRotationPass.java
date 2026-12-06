@@ -1,18 +1,15 @@
 package opt.mips;
 
+import backend.mips.model.*;
 import opt.OptConfig;
 import opt.OptPass;
-import opt.mips.model.MipsBasicBlock;
-import opt.mips.model.MipsFunction;
-import opt.mips.model.MipsInstruction;
-import opt.mips.model.MipsModule;
+import opt.mips.support.MipsCfg;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-// 保持原有匹配顺序，每轮只旋转一个循环；结构化指令避免重复文本解析
+// 保持原有匹配顺序，每轮只旋转一个循环。
 public final class MipsLoopRotationPass implements OptPass<MipsModule> {
     @Override
     public String name() {
@@ -53,13 +50,11 @@ public final class MipsLoopRotationPass implements OptPass<MipsModule> {
             }
             MipsInstruction jumpInstruction = header.instructions().get(jump);
             MipsInstruction conditionInstruction = header.instructions().get(condition);
-            if (!jumpInstruction.opcode().equals("j")
-                    || !(conditionInstruction.opcode().equals("bne")
-                    || conditionInstruction.opcode().equals("beq"))) {
+            if (jumpInstruction.opcode() != MipsOpcode.J || !conditionInstruction.isBranch()) {
                 continue;
             }
-            String falseTarget = jumpInstruction.operands().get(0);
-            String trueTarget = conditionInstruction.operands().get(2);
+            String falseTarget = jumpInstruction.label(0).name();
+            String trueTarget = conditionInstruction.label(2).name();
             if (trueTarget.equals(falseTarget) || trueTarget.equals(header.label())
                     || falseTarget.equals(header.label())) {
                 continue;
@@ -70,18 +65,20 @@ public final class MipsLoopRotationPass implements OptPass<MipsModule> {
                 if (latchLast < 0 || !isJumpTo(latch.instructions().get(latchLast), header.label())) {
                     continue;
                 }
-                Set<String> predecessors = predecessors(blocks, header.label());
+                Set<String> predecessors = new MipsCfg(function)
+                        .explicitPredecessorLabels(header.label());
                 if (predecessors.size() != 2 || !predecessors.contains(latch.label())) {
                     continue;
                 }
-                return rotate(blocks, headerIndex, latchIndex, condition);
+                return rotate(function, headerIndex, latchIndex, condition);
             }
         }
         return null;
     }
 
-    private MipsFunction rotate(List<MipsBasicBlock> blocks, int headerIndex,
+    private MipsFunction rotate(MipsFunction function, int headerIndex,
                                 int latchIndex, int condition) {
+        List<MipsBasicBlock> blocks = function.blocks();
         MipsBasicBlock header = blocks.get(headerIndex);
         MipsBasicBlock latch = blocks.get(latchIndex);
         List<MipsInstruction> cloned = new ArrayList<>(header.instructions().subList(0, condition));
@@ -93,24 +90,10 @@ public final class MipsLoopRotationPass implements OptPass<MipsModule> {
         latchInstructions.addAll(cloned);
         List<MipsBasicBlock> result = new ArrayList<>(blocks);
         result.set(latchIndex, latch.withInstructions(latchInstructions));
-        return new MipsFunction(blocks.get(0).label(), result);
-    }
-
-    private Set<String> predecessors(List<MipsBasicBlock> blocks, String target) {
-        Set<String> result = new HashSet<>();
-        for (MipsBasicBlock block : blocks) {
-            for (MipsInstruction instruction : block.instructions()) {
-                if ((instruction.opcode().equals("j") && instruction.operands().get(0).equals(target))
-                        || ((instruction.opcode().equals("bne") || instruction.opcode().equals("beq"))
-                        && instruction.operands().get(2).equals(target))) {
-                    result.add(block.label());
-                }
-            }
-        }
-        return result;
+        return function.withBlocks(result);
     }
 
     private boolean isJumpTo(MipsInstruction instruction, String target) {
-        return instruction.opcode().equals("j") && instruction.operands().get(0).equals(target);
+        return instruction.opcode() == MipsOpcode.J && instruction.label(0).name().equals(target);
     }
 }

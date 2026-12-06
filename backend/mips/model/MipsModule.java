@@ -1,19 +1,20 @@
-package opt.mips.model;
+package backend.mips.model;
+
+import backend.mips.MipsPrinter;
 
 import java.util.ArrayList;
 import java.util.List;
 
-// MIPS 模块：数据区原始行、正文入口指令和结构化函数
-public record MipsModule(List<String> dataLines, List<MipsInstruction> prelude,
+public record MipsModule(List<MipsData> data, List<MipsInstruction> prelude,
                          List<MipsFunction> functions) {
     public MipsModule {
-        dataLines = List.copyOf(dataLines);
+        data = List.copyOf(data);
         prelude = List.copyOf(prelude);
         functions = List.copyOf(functions);
     }
 
     public MipsModule withFunctions(List<MipsFunction> updated) {
-        return new MipsModule(dataLines, prelude, updated);
+        return new MipsModule(data, prelude, updated);
     }
 
     public MipsModule replaceFunction(int index, MipsFunction function) {
@@ -23,6 +24,6 @@ public record MipsModule(List<String> dataLines, List<MipsInstruction> prelude,
     }
 
     public String render() {
-        return MipsAssembly.text(this);
+        return new MipsPrinter().print(this);
     }
 }
