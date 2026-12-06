@@ -20,6 +20,7 @@ public final class MipsCfg {
     private final Map<String, Integer> indices = new HashMap<>();
     private final List<List<Integer>> successors;
     private final List<Set<Integer>> predecessors;
+    private Map<String, Set<String>> explicitPredecessors;
 
     public MipsCfg(MipsFunction function) {
         blocks = function.blocks();
@@ -87,19 +88,20 @@ public final class MipsCfg {
         return result;
     }
 
-    // 循环旋转只接受显式跳转到 header 的前驱，与原 Pass 的判定一致。
+    // 循环旋转只接受显式跳转到 header 的前驱；索引按需构建，避免影响其他 Pass。
     public Set<String> explicitPredecessorLabels(String target) {
-        Set<String> result = new LinkedHashSet<>();
-        for (MipsBasicBlock block : blocks) {
-            for (MipsInstruction instruction : block.instructions()) {
-                if ((instruction.isBranch() || instruction.isJump())
-                        && instruction.branchTarget().name().equals(target)) {
-                    result.add(block.label());
-                    break;
+        if (explicitPredecessors == null) {
+            explicitPredecessors = new HashMap<>();
+            for (MipsBasicBlock block : blocks) {
+                for (MipsInstruction instruction : block.instructions()) {
+                    if (instruction.isBranch() || instruction.isJump()) {
+                        explicitPredecessors.computeIfAbsent(instruction.branchTarget().name(),
+                                key -> new LinkedHashSet<>()).add(block.label());
+                    }
                 }
             }
         }
-        return result;
+        return explicitPredecessors.getOrDefault(target, Set.of());
     }
 
     public Integer blockIndex(String label) {

@@ -22,6 +22,7 @@ public final class FunctionInliningPass implements OptPass<IrModule> {
     private static final int MAX_MODULE_GROWTH = 3;
 
     private int serial;
+    private final Map<String, Integer> instructionCounts = new HashMap<>();
 
     @Override
     public String name() {
@@ -39,6 +40,7 @@ public final class FunctionInliningPass implements OptPass<IrModule> {
             for (IrFunction function : result.functions()) {
                 functions.put(function.name(), function);
             }
+            instructionCounts.clear();
             Set<String> recursive = recursiveFunctions(functions);
             List<IrFunction> newFunctions = new ArrayList<>();
             for (IrFunction caller : result.functions()) {
@@ -215,7 +217,7 @@ public final class FunctionInliningPass implements OptPass<IrModule> {
                 if (callee == null || recursive.contains(callee.name())) {
                     continue;
                 }
-                int instructionCount = IrTransforms.instructionsOf(callee).size();
+                int instructionCount = instructionCounts.get(callee.name());
                 int blockCount = callee.basicBlocks().size();
                 if (instructionCount <= MAX_INSTRUCTIONS && blockCount <= MAX_BLOCKS
                         && (!inLoop || (instructionCount <= 40 && blockCount <= 4))) {
@@ -230,7 +232,9 @@ public final class FunctionInliningPass implements OptPass<IrModule> {
         Map<String, List<String>> graph = new HashMap<>();
         for (IrFunction function : functions.values()) {
             List<String> calls = new ArrayList<>();
-            for (IrInstruction instruction : IrTransforms.instructionsOf(function)) {
+            List<IrInstruction> instructions = IrTransforms.instructionsOf(function);
+            instructionCounts.put(function.name(), instructions.size());
+            for (IrInstruction instruction : instructions) {
                 if (instruction instanceof IrCall call && functions.containsKey(call.functionName())) {
                     calls.add(call.functionName());
                 }

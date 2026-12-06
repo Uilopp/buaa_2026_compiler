@@ -181,37 +181,35 @@ public final class Mem2RegPass implements OptPass<IrModule> {
     }
 
     private Set<IrRegister> promotableAllocas(IrFunction function) {
-        Set<IrRegister> result = new LinkedHashSet<>();
-        for (IrInstruction instruction : IrTransforms.instructionsOf(function)) {
-            if (instruction instanceof IrAlloca alloca && !alloca.allocatedType().isArray()
-                    && !escapes(function, alloca.result())) {
-                result.add(alloca.result());
+        Set<IrRegister> candidates = new LinkedHashSet<>();
+        List<IrInstruction> instructions = IrTransforms.instructionsOf(function);
+        for (IrInstruction instruction : instructions) {
+            if (instruction instanceof IrAlloca alloca && !alloca.allocatedType().isArray()) {
+                candidates.add(alloca.result());
             }
         }
-        return result;
-    }
 
-    private boolean escapes(IrFunction function, IrRegister address) {
-        for (IrInstruction instruction : IrTransforms.instructionsOf(function)) {
-            if (instruction instanceof IrLoad load && load.pointer().equals(address)) {
-                continue;
-            }
-            if (instruction instanceof IrStore store && store.pointer().equals(address)
-                    && !store.value().equals(address)) {
-                continue;
-            }
-            final boolean[] used = {false};
-            IrTransforms.mapOperands(instruction, value -> {
-                if (value.equals(address)) {
-                    used[0] = true;
+        if (candidates.isEmpty()) {
+            return candidates;
+        }
+        Set<IrRegister> escaped = new HashSet<>();
+        for (IrInstruction instruction : instructions) {
+            for (IrValue value : instruction.inputs()) {
+                if (!(value instanceof IrRegister address) || !candidates.contains(address)) {
+                    continue;
                 }
-                return value;
-            });
-            if (used[0]) {
-                return true;
+                if (instruction instanceof IrLoad load && load.pointer().equals(address)) {
+                    continue;
+                }
+                if (instruction instanceof IrStore store && store.pointer().equals(address)
+                        && !store.value().equals(address)) {
+                    continue;
+                }
+                escaped.add(address);
             }
         }
-        return false;
+        candidates.removeAll(escaped);
+        return candidates;
     }
 
     private IrConstant zero(IrType type) {

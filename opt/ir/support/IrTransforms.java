@@ -3,8 +3,10 @@ package opt.ir.support;
 import ir.model.*;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -67,8 +69,10 @@ public final class IrTransforms {
     // CFG 改变后同步删除失效的 Phi 前驱
     public static IrFunction repairPhiPredecessors(IrFunction source) {
         List<Set<String>> predecessors = new ArrayList<>();
+        Map<String, Integer> indices = new HashMap<>();
         for (int i = 0; i < source.basicBlocks().size(); i++) {
             predecessors.add(new HashSet<>());
+            indices.putIfAbsent(source.basicBlocks().get(i).label(), i);
         }
         for (IrBasicBlock block : source.basicBlocks()) {
             if (block.instructions().isEmpty()) {
@@ -76,10 +80,10 @@ public final class IrTransforms {
             }
             IrInstruction last = block.instructions().get(block.instructions().size() - 1);
             if (last instanceof IrBranch branch) {
-                addPredecessor(source, predecessors, branch.trueLabel(), block.label());
-                addPredecessor(source, predecessors, branch.falseLabel(), block.label());
+                addPredecessor(indices, predecessors, branch.trueLabel(), block.label());
+                addPredecessor(indices, predecessors, branch.falseLabel(), block.label());
             } else if (last instanceof IrJump jump) {
-                addPredecessor(source, predecessors, jump.targetLabel(), block.label());
+                addPredecessor(indices, predecessors, jump.targetLabel(), block.label());
             }
         }
         List<IrBasicBlock> blocks = new ArrayList<>();
@@ -102,13 +106,11 @@ public final class IrTransforms {
         return copyFunction(source, blocks);
     }
 
-    private static void addPredecessor(IrFunction function, List<Set<String>> predecessors,
+    private static void addPredecessor(Map<String, Integer> indices, List<Set<String>> predecessors,
                                        String target, String predecessor) {
-        for (int i = 0; i < function.basicBlocks().size(); i++) {
-            if (function.basicBlocks().get(i).label().equals(target)) {
-                predecessors.get(i).add(predecessor);
-                return;
-            }
+        Integer index = indices.get(target);
+        if (index != null) {
+            predecessors.get(index).add(predecessor);
         }
     }
 

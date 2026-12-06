@@ -18,19 +18,30 @@ public final class ConstantFoldingPass implements OptPass<IrModule> {
     @Override
     public IrModule run(IrModule input, OptConfig config) {
         List<IrFunction> functions = new ArrayList<>();
+        boolean moduleChanged = false;
         for (IrFunction function : input.functions()) {
             List<IrBasicBlock> blocks = new ArrayList<>();
+            boolean functionChanged = false;
+            boolean cfgChanged = false;
             for (IrBasicBlock block : function.basicBlocks()) {
                 List<IrInstruction> instructions = new ArrayList<>();
                 for (IrInstruction instruction : block.instructions()) {
-                    instructions.add(fold(instruction));
+                    IrInstruction folded = fold(instruction);
+                    functionChanged |= !folded.equals(instruction);
+                    cfgChanged |= instruction instanceof IrBranch && folded instanceof IrJump;
+                    instructions.add(folded);
                 }
                 blocks.add(IrTransforms.copyBlock(block, instructions));
             }
-            functions.add(IrTransforms.repairPhiPredecessors(
-                    IrTransforms.copyFunction(function, blocks)));
+            if (!functionChanged) {
+                functions.add(function);
+                continue;
+            }
+            moduleChanged = true;
+            IrFunction transformed = IrTransforms.copyFunction(function, blocks);
+            functions.add(cfgChanged ? IrTransforms.repairPhiPredecessors(transformed) : transformed);
         }
-        return IrTransforms.copyModule(input, functions);
+        return moduleChanged ? IrTransforms.copyModule(input, functions) : input;
     }
 
     private IrInstruction fold(IrInstruction instruction) {

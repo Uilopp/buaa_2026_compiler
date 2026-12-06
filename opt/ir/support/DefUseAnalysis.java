@@ -19,10 +19,11 @@ public final class DefUseAnalysis {
         for (IrRegister parameter : function.parameters()) {
             definitions.put(parameter, null);
         }
-        for (IrInstruction instruction : IrTransforms.instructionsOf(function)) {
+        List<IrInstruction> flatInstructions = IrTransforms.instructionsOf(function);
+        for (IrInstruction instruction : flatInstructions) {
             instruction.definition().ifPresent(register -> definitions.put(register, instruction));
         }
-        for (IrInstruction instruction : IrTransforms.instructionsOf(function)) {
+        for (IrInstruction instruction : flatInstructions) {
             for (IrValue input : instruction.inputs()) {
                 if (input instanceof IrRegister register) {
                     uses.computeIfAbsent(register, key -> new java.util.ArrayList<>()).add(instruction);

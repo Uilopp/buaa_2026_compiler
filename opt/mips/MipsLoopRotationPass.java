@@ -6,11 +6,15 @@ import opt.OptPass;
 import opt.mips.support.MipsCfg;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 // 保持原有匹配顺序，每轮只旋转一个循环。
 public final class MipsLoopRotationPass implements OptPass<MipsModule> {
+    private final Map<MipsFunction, MipsCfg> cfgCache = new IdentityHashMap<>();
+
     @Override
     public String name() {
         return "MIPS 循环旋转与底部条件分支";
@@ -18,6 +22,7 @@ public final class MipsLoopRotationPass implements OptPass<MipsModule> {
 
     @Override
     public MipsModule run(MipsModule input, OptConfig config) {
+        cfgCache.clear();
         MipsModule result = input;
         while (true) {
             MipsModule rotated = rotateOnce(result);
@@ -33,6 +38,7 @@ public final class MipsLoopRotationPass implements OptPass<MipsModule> {
             MipsFunction function = input.functions().get(functionIndex);
             MipsFunction rotated = rotateFunctionOnce(function);
             if (rotated != null) {
+                cfgCache.remove(function);
                 return input.replaceFunction(functionIndex, rotated);
             }
         }
@@ -65,7 +71,7 @@ public final class MipsLoopRotationPass implements OptPass<MipsModule> {
                 if (latchLast < 0 || !isJumpTo(latch.instructions().get(latchLast), header.label())) {
                     continue;
                 }
-                Set<String> predecessors = new MipsCfg(function)
+                Set<String> predecessors = cfgFor(function)
                         .explicitPredecessorLabels(header.label());
                 if (predecessors.size() != 2 || !predecessors.contains(latch.label())) {
                     continue;
@@ -74,6 +80,10 @@ public final class MipsLoopRotationPass implements OptPass<MipsModule> {
             }
         }
         return null;
+    }
+
+    private MipsCfg cfgFor(MipsFunction function) {
+        return cfgCache.computeIfAbsent(function, MipsCfg::new);
     }
 
     private MipsFunction rotate(MipsFunction function, int headerIndex,
