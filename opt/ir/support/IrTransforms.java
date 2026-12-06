@@ -1,0 +1,135 @@
+package opt.ir.support;
+
+import ir.model.*;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.function.Function;
+
+// IR 重建与操作数替换工具 Pass 不直接修改原指令列表
+public final class IrTransforms {
+    private IrTransforms() {
+    }
+
+    public static IrInstruction mapOperands(IrInstruction instruction,
+                                            Function<IrValue, IrValue> mapper) {
+        return instruction.withInputs(instruction.inputs().stream().map(mapper).toList());
+    }
+
+    public static IrRegister resultOf(IrInstruction instruction) {
+        return instruction.definition().orElse(null);
+    }
+
+    public static boolean hasSideEffects(IrInstruction instruction) {
+        return instruction.hasSideEffects();
+    }
+
+    public static IrBasicBlock copyBlock(IrBasicBlock source, List<IrInstruction> instructions) {
+        IrBasicBlock result = new IrBasicBlock(source.label());
+        for (IrInstruction instruction : instructions) {
+            result.addInstruction(instruction);
+        }
+        return result;
+    }
+
+    public static IrFunction copyFunction(IrFunction source, List<IrBasicBlock> blocks) {
+        IrFunction result = new IrFunction(source.name(), source.returnType(), source.parameters());
+        for (IrBasicBlock block : blocks) {
+            result.addBasicBlock(block);
+        }
+        return result;
+    }
+
+    public static IrModule copyModule(IrModule source, List<IrFunction> functions) {
+        IrModule result = new IrModule();
+        for (IrGlobalVariable global : source.globals()) {
+            result.addGlobal(global);
+        }
+        for (String runtime : source.runtimeFunctions()) {
+            result.useRuntime(runtime);
+        }
+        for (IrFunction function : functions) {
+            result.addFunction(function);
+        }
+        return result;
+    }
+
+    public static List<IrInstruction> instructionsOf(IrFunction function) {
+        List<IrInstruction> result = new ArrayList<>();
+        for (IrBasicBlock block : function.basicBlocks()) {
+            result.addAll(block.instructions());
+        }
+        return result;
+    }
+
+    // CFG 改变后同步删除失效的 Phi 前驱
+    public static IrFunction repairPhiPredecessors(IrFunction source) {
+        List<Set<String>> predecessors = new ArrayList<>();
+        for (int i = 0; i < source.basicBlocks().size(); i++) {
+            predecessors.add(new HashSet<>());
+        }
+        for (IrBasicBlock block : source.basicBlocks()) {
+            if (block.instructions().isEmpty()) {
+                continue;
+            }
+            IrInstruction last = block.instructions().get(block.instructions().size() - 1);
+            if (last instanceof IrBranch branch) {
+                addPredecessor(source, predecessors, branch.trueLabel(), block.label());
+                addPredecessor(source, predecessors, branch.falseLabel(), block.label());
+            } else if (last instanceof IrJump jump) {
+                addPredecessor(source, predecessors, jump.targetLabel(), block.label());
+            }
+        }
+        List<IrBasicBlock> blocks = new ArrayList<>();
+        for (int i = 0; i < source.basicBlocks().size(); i++) {
+            IrBasicBlock block = source.basicBlocks().get(i);
+            Set<String> blockPredecessors = predecessors.get(i);
+            List<IrInstruction> instructions = new ArrayList<>();
+            for (IrInstruction instruction : block.instructions()) {
+                if (instruction instanceof IrPhi phi) {
+                    List<IrPhiOperand> operands = phi.operands().stream()
+                            .filter(operand -> blockPredecessors.contains(operand.label()))
+                            .toList();
+                    instructions.add(new IrPhi(phi.result(), operands));
+                } else {
+                    instructions.add(instruction);
+                }
+            }
+            blocks.add(copyBlock(block, instructions));
+        }
+        return copyFunction(source, blocks);
+    }
+
+    private static void addPredecessor(IrFunction function, List<Set<String>> predecessors,
+                                       String target, String predecessor) {
+        for (int i = 0; i < function.basicBlocks().size(); i++) {
+            if (function.basicBlocks().get(i).label().equals(target)) {
+                predecessors.get(i).add(predecessor);
+                return;
+            }
+        }
+    }
+
+    public static boolean sameShape(IrModule left, IrModule right) {
+        if (left.functions().size() != right.functions().size()) {
+            return false;
+        }
+        for (int i = 0; i < left.functions().size(); i++) {
+            IrFunction a = left.functions().get(i);
+            IrFunction b = right.functions().get(i);
+            if (a.basicBlocks().size() != b.basicBlocks().size()) {
+                return false;
+            }
+            for (int j = 0; j < a.basicBlocks().size(); j++) {
+                IrBasicBlock x = a.basicBlocks().get(j);
+                IrBasicBlock y = b.basicBlocks().get(j);
+                if (!x.label().equals(y.label()) || !x.instructions().equals(y.instructions())) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+}

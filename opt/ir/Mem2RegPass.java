@@ -1,0 +1,220 @@
+package opt.ir;
+
+import ir.model.*;
+import opt.OptConfig;
+import opt.OptPass;
+import opt.ir.support.ControlFlowAnalysis;
+import opt.ir.support.IrTransforms;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+// 将地址未捕获的标量 alloca 提升为 SSA 值 并在汇合点插入 phi
+public final class Mem2RegPass implements OptPass<IrModule> {
+    private int serial;
+
+    @Override
+    public String name() {
+        return "IR mem2reg 与 phi 构造";
+    }
+
+    @Override
+    public IrModule run(IrModule input, OptConfig config) {
+        serial = 0;
+        List<IrFunction> functions = new ArrayList<>();
+        for (IrFunction function : input.functions()) {
+            functions.add(promote(function, config));
+        }
+        return IrTransforms.copyModule(input, functions);
+    }
+
+    private IrFunction promote(IrFunction function, OptConfig config) {
+        Set<IrRegister> promotable = promotableAllocas(function);
+        if (promotable.isEmpty()) {
+            return function;
+        }
+        ControlFlowAnalysis cfg = config.analyses().cfg(function);
+        Map<Integer, Map<IrRegister, IrValue>> outStates = new HashMap<>();
+        Map<Integer, Map<IrRegister, IrRegister>> phis = new HashMap<>();
+        while (true) {
+            boolean changed = false;
+            for (int block : cfg.reachable()) {
+                Map<IrRegister, IrValue> entry = entryState(block, cfg, promotable, outStates, phis);
+                Map<IrRegister, IrValue> out = simulate(function.basicBlocks().get(block), entry, promotable);
+                if (!out.equals(outStates.get(block))) {
+                    outStates.put(block, out);
+                    changed = true;
+                }
+            }
+            if (!changed) {
+                break;
+            }
+        }
+
+        List<IrBasicBlock> blocks = new ArrayList<>();
+        for (int block = 0; block < function.basicBlocks().size(); block++) {
+            IrBasicBlock source = function.basicBlocks().get(block);
+            List<IrInstruction> instructions = new ArrayList<>();
+            if (cfg.reachable().contains(block)) {
+                Map<IrRegister, IrValue> entry = entryState(block, cfg, promotable, outStates, phis);
+                for (IrRegister address : promotable) {
+                    IrRegister phi = phis.getOrDefault(block, Map.of()).get(address);
+                    if (phi != null) {
+                        List<IrPhiOperand> operands = new ArrayList<>();
+                        for (int predecessor : cfg.predecessors().get(block)) {
+                            if (cfg.reachable().contains(predecessor)) {
+                                IrValue value = outStates.getOrDefault(predecessor, Map.of())
+                                        .getOrDefault(address, zero(address.type().elementType()));
+                                operands.add(new IrPhiOperand(function.basicBlocks().get(predecessor).label(), value));
+                            }
+                        }
+                        instructions.add(simplifyPhi(phi, operands));
+                    }
+                }
+                Map<IrRegister, IrValue> replacements = new HashMap<>();
+                for (IrInstruction instruction : source.instructions()) {
+                    if (instruction instanceof IrAlloca alloca && promotable.contains(alloca.result())) {
+                        continue;
+                    }
+                    if (instruction instanceof IrLoad load && promotable.contains(load.pointer())) {
+                        IrValue value = entry.get(load.pointer());
+                        instructions.add(new IrMove(load.result(), value));
+                        replacements.put(load.result(), value);
+                        continue;
+                    }
+                    if (instruction instanceof IrStore store && promotable.contains(store.pointer())) {
+                        entry.put((IrRegister) store.pointer(), resolve(store.value(), replacements));
+                        continue;
+                    }
+                    instructions.add(instruction);
+                }
+            } else {
+                instructions.addAll(source.instructions());
+            }
+            blocks.add(IrTransforms.copyBlock(source, instructions));
+        }
+        return IrTransforms.copyFunction(function, blocks);
+    }
+
+    private Map<IrRegister, IrValue> entryState(int block, ControlFlowAnalysis cfg,
+                                                Set<IrRegister> promotable,
+                                                Map<Integer, Map<IrRegister, IrValue>> outStates,
+                                                Map<Integer, Map<IrRegister, IrRegister>> phis) {
+        Map<IrRegister, IrValue> result = new HashMap<>();
+        for (IrRegister address : promotable) {
+            if (block == 0) {
+                result.put(address, zero(address.type().elementType()));
+                continue;
+            }
+            IrRegister phi = phis.getOrDefault(block, Map.of()).get(address);
+            if (phi != null) {
+                result.put(address, phi);
+                continue;
+            }
+            Set<IrValue> values = new HashSet<>();
+            for (int predecessor : cfg.predecessors().get(block)) {
+                if (!cfg.reachable().contains(predecessor)) {
+                    continue;
+                }
+                IrValue value = outStates.getOrDefault(predecessor, Map.of()).get(address);
+                if (value != null) {
+                    values.add(value);
+                }
+            }
+            if (values.size() == 1) {
+                result.put(address, values.iterator().next());
+            } else if (values.size() > 1) {
+                IrRegister created = new IrRegister("_phi" + serial++ + "_" + address.name(),
+                        address.type().elementType());
+                phis.computeIfAbsent(block, key -> new HashMap<>()).put(address, created);
+                result.put(address, created);
+            } else {
+                result.put(address, zero(address.type().elementType()));
+            }
+        }
+        return result;
+    }
+
+    private Map<IrRegister, IrValue> simulate(IrBasicBlock block, Map<IrRegister, IrValue> entry,
+                                              Set<IrRegister> promotable) {
+        Map<IrRegister, IrValue> state = new HashMap<>(entry);
+        Map<IrRegister, IrValue> replacements = new HashMap<>();
+        for (IrInstruction instruction : block.instructions()) {
+            if (instruction instanceof IrLoad load && promotable.contains(load.pointer())) {
+                replacements.put(load.result(), state.get(load.pointer()));
+            } else if (instruction instanceof IrStore store && promotable.contains(store.pointer())) {
+                state.put((IrRegister) store.pointer(), resolve(store.value(), replacements));
+            }
+        }
+        return state;
+    }
+
+    private IrValue resolve(IrValue value, Map<IrRegister, IrValue> replacements) {
+        IrValue current = value;
+        Set<IrRegister> visited = new HashSet<>();
+        while (current instanceof IrRegister register && replacements.containsKey(register)
+                && visited.add(register)) {
+            current = replacements.get(register);
+        }
+        return current;
+    }
+
+    private IrInstruction simplifyPhi(IrRegister result, List<IrPhiOperand> operands) {
+        IrValue replacement = null;
+        for (IrPhiOperand operand : operands) {
+            IrValue value = operand.value();
+            if (value.equals(result)) {
+                continue;
+            }
+            if (replacement == null) {
+                replacement = value;
+            } else if (!replacement.equals(value)) {
+                return new IrPhi(result, operands);
+            }
+        }
+        return replacement == null ? new IrPhi(result, operands) : new IrMove(result, replacement);
+    }
+
+    private Set<IrRegister> promotableAllocas(IrFunction function) {
+        Set<IrRegister> result = new LinkedHashSet<>();
+        for (IrInstruction instruction : IrTransforms.instructionsOf(function)) {
+            if (instruction instanceof IrAlloca alloca && !alloca.allocatedType().isArray()
+                    && !escapes(function, alloca.result())) {
+                result.add(alloca.result());
+            }
+        }
+        return result;
+    }
+
+    private boolean escapes(IrFunction function, IrRegister address) {
+        for (IrInstruction instruction : IrTransforms.instructionsOf(function)) {
+            if (instruction instanceof IrLoad load && load.pointer().equals(address)) {
+                continue;
+            }
+            if (instruction instanceof IrStore store && store.pointer().equals(address)
+                    && !store.value().equals(address)) {
+                continue;
+            }
+            final boolean[] used = {false};
+            IrTransforms.mapOperands(instruction, value -> {
+                if (value.equals(address)) {
+                    used[0] = true;
+                }
+                return value;
+            });
+            if (used[0]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private IrConstant zero(IrType type) {
+        return new IrConstant(type, 0);
+    }
+}
