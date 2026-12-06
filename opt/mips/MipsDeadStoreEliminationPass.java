@@ -2,8 +2,10 @@ package opt.mips;
 
 import opt.OptConfig;
 import opt.OptPass;
-import opt.mips.model.MipsAssembly;
+import opt.mips.model.MipsBasicBlock;
+import opt.mips.model.MipsFunction;
 import opt.mips.model.MipsInstruction;
+import opt.mips.model.MipsModule;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -12,43 +14,48 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-// 基于 CFG 的栈槽活跃分析 删除不再被读取的虚拟寄存器存储
-public final class MipsDeadStoreEliminationPass implements OptPass<String> {
-    private static final class Block {
-        private final int start;
-        private final int end;
-        private final List<Integer> successors = new ArrayList<>();
-
-        private Block(int start, int end) {
-            this.start = start;
-            this.end = end;
-        }
-    }
-
+// 基于结构化 CFG 的栈槽活跃分析，删除不再被读取的虚拟寄存器存储
+public final class MipsDeadStoreEliminationPass implements OptPass<MipsModule> {
     @Override
     public String name() {
         return "MIPS 栈槽活跃分析与死存储删除";
     }
 
     @Override
-    public String run(String input, OptConfig config) {
-        List<String> lines = MipsAssembly.lines(input);
-        List<Block> blocks = findBlocks(lines);
-        if (blocks.isEmpty()) {
-            return input;
+    public MipsModule run(MipsModule input, OptConfig config) {
+        List<MipsFunction> functions = new ArrayList<>();
+        for (MipsFunction function : input.functions()) {
+            functions.add(eliminateFunction(function));
         }
-        Set<Integer> removed = eliminate(lines, blocks);
-        List<String> result = new ArrayList<>();
-        for (int i = 0; i < lines.size(); i++) {
-            if (!removed.contains(i)) {
-                result.add(lines.get(i));
-            }
-        }
-        return MipsAssembly.text(result);
+        return input.withFunctions(functions);
     }
 
-    private Set<Integer> eliminate(List<String> lines, List<Block> blocks) {
-        Map<Integer, Set<String>> callSlots = findCallSlots(lines, blocks);
+    private MipsFunction eliminateFunction(MipsFunction function) {
+        List<MipsBasicBlock> blocks = function.blocks();
+        if (blocks.isEmpty()) {
+            return function;
+        }
+        List<List<Integer>> successors = findSuccessors(blocks);
+        Map<Integer, Map<Integer, Set<String>>> callSlots = findCallSlots(blocks);
+        Map<Integer, Set<Integer>> removed = eliminate(blocks, successors, callSlots);
+
+        List<MipsBasicBlock> result = new ArrayList<>();
+        for (int block = 0; block < blocks.size(); block++) {
+            Set<Integer> blockRemoved = removed.getOrDefault(block, Set.of());
+            List<MipsInstruction> instructions = new ArrayList<>();
+            for (int i = 0; i < blocks.get(block).instructions().size(); i++) {
+                if (!blockRemoved.contains(i)) {
+                    instructions.add(blocks.get(block).instructions().get(i));
+                }
+            }
+            result.add(blocks.get(block).withInstructions(instructions));
+        }
+        return function.withBlocks(result);
+    }
+
+    private Map<Integer, Set<Integer>> eliminate(
+            List<MipsBasicBlock> blocks, List<List<Integer>> successors,
+            Map<Integer, Map<Integer, Set<String>>> callSlots) {
         Map<Integer, Set<String>> liveIn = new HashMap<>();
         Map<Integer, Set<String>> liveOut = new HashMap<>();
         for (int i = 0; i < blocks.size(); i++) {
@@ -59,12 +66,12 @@ public final class MipsDeadStoreEliminationPass implements OptPass<String> {
         while (changed) {
             changed = false;
             for (int i = blocks.size() - 1; i >= 0; i--) {
-                Block block = blocks.get(i);
                 Set<String> out = new HashSet<>();
-                for (int successor : block.successors) {
+                for (int successor : successors.get(i)) {
                     out.addAll(liveIn.get(successor));
                 }
-                Set<String> in = transfer(lines, block, out, callSlots, null);
+                Set<String> in = transfer(blocks.get(i), out,
+                        callSlots.getOrDefault(i, Map.of()), null);
                 if (!out.equals(liveOut.get(i)) || !in.equals(liveIn.get(i))) {
                     changed = true;
                     liveOut.put(i, out);
@@ -73,25 +80,25 @@ public final class MipsDeadStoreEliminationPass implements OptPass<String> {
             }
         }
 
-        Set<Integer> removed = new HashSet<>();
+        Map<Integer, Set<Integer>> removed = new HashMap<>();
         for (int i = 0; i < blocks.size(); i++) {
-            transfer(lines, blocks.get(i), liveOut.get(i), callSlots, removed);
+            Set<Integer> blockRemoved = new HashSet<>();
+            transfer(blocks.get(i), liveOut.get(i), callSlots.getOrDefault(i, Map.of()), blockRemoved);
+            removed.put(i, blockRemoved);
         }
         return removed;
     }
 
-    private Map<Integer, Set<String>> findCallSlots(List<String> lines, List<Block> blocks) {
-        Map<Integer, Set<String>> result = new HashMap<>();
-        for (Block block : blocks) {
+    private Map<Integer, Map<Integer, Set<String>>> findCallSlots(List<MipsBasicBlock> blocks) {
+        Map<Integer, Map<Integer, Set<String>>> result = new HashMap<>();
+        for (int block = 0; block < blocks.size(); block++) {
             Set<String> recentStores = new HashSet<>();
-            for (int i = block.start + 1; i < block.end; i++) {
-                var parsed = MipsInstruction.parse(lines.get(i));
-                if (parsed.isEmpty()) {
-                    continue;
-                }
-                MipsInstruction instruction = parsed.get();
+            Map<Integer, Set<String>> calls = new HashMap<>();
+            List<MipsInstruction> instructions = blocks.get(block).instructions();
+            for (int i = 0; i < instructions.size(); i++) {
+                MipsInstruction instruction = instructions.get(i);
                 if (instruction.opcode().equals("jal")) {
-                    result.put(i, Set.copyOf(recentStores));
+                    calls.put(i, Set.copyOf(recentStores));
                     recentStores.clear();
                 }
                 String slot = instruction.directWordSlot();
@@ -99,19 +106,17 @@ public final class MipsDeadStoreEliminationPass implements OptPass<String> {
                     recentStores.add(slot);
                 }
             }
+            result.put(block, calls);
         }
         return result;
     }
 
-    private Set<String> transfer(List<String> lines, Block block, Set<String> out,
+    private Set<String> transfer(MipsBasicBlock block, Set<String> out,
                                  Map<Integer, Set<String>> callSlots, Set<Integer> removed) {
         Set<String> live = new HashSet<>(out);
-        for (int i = block.end - 1; i > block.start; i--) {
-            var parsed = MipsInstruction.parse(lines.get(i));
-            if (parsed.isEmpty()) {
-                continue;
-            }
-            MipsInstruction instruction = parsed.get();
+        List<MipsInstruction> instructions = block.instructions();
+        for (int i = instructions.size() - 1; i >= 0; i--) {
+            MipsInstruction instruction = instructions.get(i);
             if (instruction.opcode().equals("jal")) {
                 live.addAll(callSlots.getOrDefault(i, Set.of()));
                 continue;
@@ -132,76 +137,43 @@ public final class MipsDeadStoreEliminationPass implements OptPass<String> {
         return live;
     }
 
-    private List<Block> findBlocks(List<String> lines) {
-        int text = -1;
-        for (int i = 0; i < lines.size(); i++) {
-            if (lines.get(i).trim().equals(".text")) {
-                text = i;
-                break;
-            }
-        }
-        if (text < 0) {
-            return List.of();
-        }
-        List<Integer> labels = new ArrayList<>();
-        for (int i = text + 1; i < lines.size(); i++) {
-            if (MipsAssembly.isLabel(lines.get(i))) {
-                labels.add(i);
-            }
-        }
-        List<Block> blocks = new ArrayList<>();
+    private List<List<Integer>> findSuccessors(List<MipsBasicBlock> blocks) {
         Map<String, Integer> indices = new HashMap<>();
-        for (int i = 0; i < labels.size(); i++) {
-            int start = labels.get(i);
-            int end = i + 1 < labels.size() ? labels.get(i + 1) : lines.size();
-            indices.put(MipsAssembly.labelName(lines.get(start)), i);
-            blocks.add(new Block(start, end));
+        List<List<Integer>> result = new ArrayList<>();
+        for (int i = 0; i < blocks.size(); i++) {
+            indices.put(blocks.get(i).label(), i);
+            result.add(new ArrayList<>());
         }
         for (int i = 0; i < blocks.size(); i++) {
-            Block block = blocks.get(i);
-            for (int current = block.start + 1; current < block.end; current++) {
-                var parsed = MipsInstruction.parse(lines.get(current));
-                if (parsed.isEmpty()) {
-                    continue;
-                }
-                MipsInstruction instruction = parsed.get();
+            List<MipsInstruction> instructions = blocks.get(i).instructions();
+            for (MipsInstruction instruction : instructions) {
                 if (instruction.opcode().equals("bne") || instruction.opcode().equals("beq")) {
-                    Integer successor = indices.get(instruction.operands().get(2));
-                    if (successor != null && !block.successors.contains(successor)) {
-                        block.successors.add(successor);
-                    }
+                    addSuccessor(result.get(i), indices, instruction.operands().get(2));
                 }
             }
-            int last = lastInstruction(lines, block);
-            var parsed = last < 0 ? null : MipsInstruction.parse(lines.get(last));
-            if (last < 0 || parsed.isEmpty()) {
+            if (instructions.isEmpty()) {
                 if (i + 1 < blocks.size()) {
-                    block.successors.add(i + 1);
+                    result.get(i).add(i + 1);
                 }
                 continue;
             }
-            MipsInstruction instruction = parsed.get();
-            if (instruction.opcode().equals("jr")) {
+            MipsInstruction last = instructions.get(instructions.size() - 1);
+            if (last.opcode().equals("jr")) {
                 continue;
             }
-            if (instruction.opcode().equals("j")) {
-                Integer successor = indices.get(instruction.operands().get(0));
-                if (successor != null && !block.successors.contains(successor)) {
-                    block.successors.add(successor);
-                }
+            if (last.opcode().equals("j")) {
+                addSuccessor(result.get(i), indices, last.operands().get(0));
             } else if (i + 1 < blocks.size()) {
-                block.successors.add(i + 1);
+                result.get(i).add(i + 1);
             }
         }
-        return blocks;
+        return result;
     }
 
-    private int lastInstruction(List<String> lines, Block block) {
-        for (int i = block.end - 1; i > block.start; i--) {
-            if (!lines.get(i).isBlank()) {
-                return i;
-            }
+    private void addSuccessor(List<Integer> successors, Map<String, Integer> indices, String target) {
+        Integer successor = indices.get(target);
+        if (successor != null && !successors.contains(successor)) {
+            successors.add(successor);
         }
-        return -1;
     }
 }

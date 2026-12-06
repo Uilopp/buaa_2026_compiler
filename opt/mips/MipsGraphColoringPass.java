@@ -2,36 +2,25 @@ package opt.mips;
 
 import opt.OptConfig;
 import opt.OptPass;
-import opt.mips.model.MipsAssembly;
+import opt.mips.model.MipsBasicBlock;
+import opt.mips.model.MipsFunction;
 import opt.mips.model.MipsInstruction;
+import opt.mips.model.MipsModule;
 
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-// 直线叶子区域使用活跃分析与冲突图着色；回边或调用区域回退到保守栈槽提升
-public final class MipsGraphColoringPass implements OptPass<String> {
+// 直线叶子函数使用活跃分析与冲突图着色；回边或调用函数回退到保守栈槽提升
+public final class MipsGraphColoringPass implements OptPass<MipsModule> {
     private static final String[] SAVED = {"$s0", "$s1", "$s2", "$s3", "$s4", "$s5", "$s6", "$s7"};
     private static final String[] TEMPORARY = {"$t3", "$t4", "$t5", "$t6", "$t7", "$t8"};
-
-    private record Region(int start, int end, int prologue) {
-    }
-
-    private static final class Block {
-        private final int start;
-        private final int end;
-        private final List<Integer> successors = new ArrayList<>();
-
-        private Block(int start, int end) {
-            this.start = start;
-            this.end = end;
-        }
-    }
 
     private static final class Analysis {
         private final Set<String> candidates = new HashSet<>();
@@ -46,30 +35,24 @@ public final class MipsGraphColoringPass implements OptPass<String> {
     }
 
     @Override
-    public String run(String input, OptConfig config) {
-        List<String> lines = MipsAssembly.lines(input);
-        List<String> result = new ArrayList<>();
-        int cursor = 0;
-        for (Region region : findRegions(lines)) {
-            result.addAll(lines.subList(cursor, region.start()));
-            result.addAll(transformRegion(lines, region));
-            cursor = region.end();
+    public MipsModule run(MipsModule input, OptConfig config) {
+        List<MipsFunction> functions = new ArrayList<>();
+        for (MipsFunction function : input.functions()) {
+            if (requiresFallback(function)) {
+                MipsModule single = new MipsModule(List.of(), List.of(), List.of(function));
+                functions.add(new MipsGlobalRegisterPass().run(single, config).functions().get(0));
+            } else {
+                functions.add(transformFunction(function));
+            }
         }
-        result.addAll(lines.subList(cursor, lines.size()));
-        return MipsAssembly.text(result);
+        return input.withFunctions(functions);
     }
 
-    private List<String> transformRegion(List<String> lines, Region region) {
-        if (requiresFallback(lines, region)) {
-            String transformed = new MipsGlobalRegisterPass().run(MipsAssembly.text(
-                    lines.subList(region.start(), region.end())), new OptConfig());
-            return MipsAssembly.lines(transformed);
-        }
-        Analysis analysis = analyze(lines, region);
-        Map<String, String> allocation = color(analysis,
-                lines.get(region.start()).trim().equals("main:"));
+    private MipsFunction transformFunction(MipsFunction function) {
+        Analysis analysis = analyze(function);
+        Map<String, String> allocation = color(analysis, function.name().equals("main"));
         if (allocation.isEmpty()) {
-            return new ArrayList<>(lines.subList(region.start(), region.end()));
+            return function;
         }
         Map<String, String> saveSlots = new HashMap<>();
         for (Map.Entry<String, String> entry : allocation.entrySet()) {
@@ -78,105 +61,97 @@ public final class MipsGraphColoringPass implements OptPass<String> {
             }
         }
 
-        List<String> result = new ArrayList<>();
-        boolean main = lines.get(region.start()).trim().equals("main:");
-        for (int i = region.start(); i < region.end(); i++) {
-            if (i == region.prologue()) {
-                result.add(lines.get(i));
-                if (!main) {
-                    appendSavedRegisters(result, saveSlots, false);
+        boolean main = function.name().equals("main");
+        List<MipsBasicBlock> blocks = new ArrayList<>();
+        for (MipsBasicBlock block : function.blocks()) {
+            List<MipsInstruction> result = new ArrayList<>();
+            for (MipsInstruction instruction : block.instructions()) {
+                if (isMove(instruction, "$fp", "$sp")) {
+                    result.add(instruction);
+                    if (!main) {
+                        appendSavedRegisters(result, saveSlots, false);
+                    }
+                    continue;
                 }
-                continue;
+                if (isMove(instruction, "$sp", "$fp") && !main) {
+                    appendSavedRegisters(result, saveSlots, true);
+                    result.add(instruction);
+                    continue;
+                }
+                String slot = instruction.directWordSlot();
+                String register = slot == null ? null : allocation.get(slot);
+                if (register == null) {
+                    result.add(instruction);
+                    continue;
+                }
+                String operand = instruction.operands().get(0);
+                if (!operand.equals(register)) {
+                    result.add(new MipsInstruction("move", instruction.opcode().equals("lw")
+                            ? List.of(operand, register) : List.of(register, operand)));
+                }
             }
-            String line = lines.get(i).trim();
-            if (line.equals("move $sp, $fp") && !main) {
-                appendSavedRegisters(result, saveSlots, true);
-                result.add(lines.get(i));
-                continue;
-            }
-            var parsed = MipsInstruction.parse(line);
-            if (parsed.isEmpty()) {
-                result.add(lines.get(i));
-                continue;
-            }
-            MipsInstruction instruction = parsed.get();
-            String slot = instruction.directWordSlot();
-            String register = slot == null ? null : allocation.get(slot);
-            if (register == null) {
-                result.add(lines.get(i));
-                continue;
-            }
-            String operand = instruction.operands().get(0);
-            if (!operand.equals(register)) {
-                result.add(new MipsInstruction("move", instruction.opcode().equals("lw")
-                        ? List.of(operand, register) : List.of(register, operand)).format());
-            }
+            blocks.add(block.withInstructions(result));
         }
-        return result;
+        return function.withBlocks(blocks);
     }
 
-    private boolean requiresFallback(List<String> lines, Region region) {
+    private boolean isMove(MipsInstruction instruction, String destination, String source) {
+        return instruction.opcode().equals("move")
+                && instruction.operands().equals(List.of(destination, source));
+    }
+
+    private boolean requiresFallback(MipsFunction function) {
         Map<String, Integer> labels = new HashMap<>();
-        for (int i = region.start(); i < region.end(); i++) {
-            if (MipsAssembly.isLabel(lines.get(i))) {
-                labels.put(MipsAssembly.labelName(lines.get(i)), i);
-            }
+        for (int i = 0; i < function.blocks().size(); i++) {
+            labels.put(function.blocks().get(i).label(), i);
         }
-        for (int i = region.start(); i < region.end(); i++) {
-            var parsed = MipsInstruction.parse(lines.get(i));
-            if (parsed.isEmpty()) {
-                continue;
-            }
-            MipsInstruction instruction = parsed.get();
-            if (instruction.opcode().equals("jal")) {
-                return true;
-            }
-            if (instruction.opcode().equals("j") || instruction.opcode().equals("bne")
-                    || instruction.opcode().equals("beq")) {
-                int operand = instruction.opcode().equals("j") ? 0 : 2;
-                Integer target = labels.get(instruction.operands().get(operand));
-                if (target != null && target < i) {
+        for (int block = 0; block < function.blocks().size(); block++) {
+            for (MipsInstruction instruction : function.blocks().get(block).instructions()) {
+                if (instruction.opcode().equals("jal")) {
                     return true;
+                }
+                if (instruction.opcode().equals("j") || instruction.opcode().equals("bne")
+                        || instruction.opcode().equals("beq")) {
+                    int operand = instruction.opcode().equals("j") ? 0 : 2;
+                    Integer target = labels.get(instruction.operands().get(operand));
+                    if (target != null && target <= block) {
+                        return true;
+                    }
                 }
             }
         }
         return false;
     }
 
-    private Analysis analyze(List<String> lines, Region region) {
+    private Analysis analyze(MipsFunction function) {
         Analysis result = new Analysis();
-        Set<String> excluded = callArgumentSlots(lines, region);
-        int frameSize = frameSize(lines, region);
-        Map<Integer, Integer> loopDepths = loopDepths(lines, region);
-        for (int i = region.start(); i < region.end(); i++) {
-            var parsed = MipsInstruction.parse(lines.get(i));
-            if (parsed.isEmpty()) {
-                continue;
+        Set<String> excluded = callArgumentSlots(function);
+        int frameSize = frameSize(function);
+        Map<MipsInstruction, Integer> loopDepths = loopDepths(function);
+        for (MipsBasicBlock block : function.blocks()) {
+            for (MipsInstruction instruction : block.instructions()) {
+                String slot = instruction.directWordSlot();
+                if (slot == null || excluded.contains(slot) || slotOffset(slot) >= frameSize
+                        || instruction.operands().get(0).equals("$fp")
+                        || instruction.operands().get(0).equals("$ra")) {
+                    continue;
+                }
+                result.candidates.add(slot);
+                int depth = loopDepths.getOrDefault(instruction, 0);
+                int weight = depth == 0 ? 1 : depth == 1 ? 10 : 100;
+                result.scores.merge(slot, weight, Integer::sum);
             }
-            MipsInstruction instruction = parsed.get();
-            String slot = instruction.directWordSlot();
-            if (slot == null || excluded.contains(slot) || slotOffset(slot) >= frameSize
-                    || instruction.operands().get(0).equals("$fp")
-                    || instruction.operands().get(0).equals("$ra")) {
-                continue;
-            }
-            result.candidates.add(slot);
-            int depth = loopDepths.getOrDefault(i, 0);
-            int weight = depth == 0 ? 1 : depth == 1 ? 10 : 100;
-            result.scores.merge(slot, weight, Integer::sum);
         }
         for (String candidate : result.candidates) {
             result.interference.put(candidate, new HashSet<>());
         }
 
-        List<Block> blocks = findBlocks(lines, region);
+        List<MipsBasicBlock> blocks = function.blocks();
         Map<String, Integer> slotBlocks = new HashMap<>();
         Set<String> multipleBlocks = new HashSet<>();
         for (int block = 0; block < blocks.size(); block++) {
-            Block current = blocks.get(block);
-            for (int i = current.start + 1; i < current.end; i++) {
-                String slot = MipsInstruction.parse(lines.get(i))
-                        .map(MipsInstruction::directWordSlot).orElse(null);
+            for (MipsInstruction instruction : blocks.get(block).instructions()) {
+                String slot = instruction.directWordSlot();
                 if (slot == null || !result.candidates.contains(slot)) {
                     continue;
                 }
@@ -187,6 +162,7 @@ public final class MipsGraphColoringPass implements OptPass<String> {
             }
         }
         result.crossesCall.addAll(multipleBlocks);
+        List<List<Integer>> successors = findSuccessors(blocks);
         Map<Integer, Set<String>> liveIn = new HashMap<>();
         Map<Integer, Set<String>> liveOut = new HashMap<>();
         for (int i = 0; i < blocks.size(); i++) {
@@ -198,10 +174,10 @@ public final class MipsGraphColoringPass implements OptPass<String> {
             changed = false;
             for (int i = blocks.size() - 1; i >= 0; i--) {
                 Set<String> out = new HashSet<>();
-                for (int successor : blocks.get(i).successors) {
+                for (int successor : successors.get(i)) {
                     out.addAll(liveIn.get(successor));
                 }
-                Set<String> in = transfer(lines, blocks.get(i), out, result, null);
+                Set<String> in = transfer(blocks.get(i), out, result, null);
                 if (!out.equals(liveOut.get(i)) || !in.equals(liveIn.get(i))) {
                     liveOut.put(i, out);
                     liveIn.put(i, in);
@@ -210,21 +186,18 @@ public final class MipsGraphColoringPass implements OptPass<String> {
             }
         }
         for (int i = 0; i < blocks.size(); i++) {
-            transfer(lines, blocks.get(i), liveOut.get(i), result, result.interference);
+            transfer(blocks.get(i), liveOut.get(i), result, result.interference);
         }
         return result;
     }
 
-    private Set<String> transfer(List<String> lines, Block block, Set<String> out,
+    private Set<String> transfer(MipsBasicBlock block, Set<String> out,
                                  Analysis analysis, Map<String, Set<String>> interference) {
         Set<String> live = new HashSet<>(out);
         live.retainAll(analysis.candidates);
-        for (int i = block.end - 1; i > block.start; i--) {
-            var parsed = MipsInstruction.parse(lines.get(i));
-            if (parsed.isEmpty()) {
-                continue;
-            }
-            MipsInstruction instruction = parsed.get();
+        List<MipsInstruction> instructions = block.instructions();
+        for (int i = instructions.size() - 1; i >= 0; i--) {
+            MipsInstruction instruction = instructions.get(i);
             if (instruction.opcode().equals("jal")) {
                 analysis.crossesCall.addAll(live);
                 continue;
@@ -293,56 +266,45 @@ public final class MipsGraphColoringPass implements OptPass<String> {
         return null;
     }
 
-    private void appendSavedRegisters(List<String> output, Map<String, String> saveSlots, boolean load) {
+    private void appendSavedRegisters(List<MipsInstruction> output,
+                                      Map<String, String> saveSlots, boolean load) {
         for (String register : SAVED) {
             String slot = saveSlots.get(register);
             if (slot != null) {
-                output.add(new MipsInstruction(load ? "lw" : "sw", List.of(register, slot)).format());
+                output.add(new MipsInstruction(load ? "lw" : "sw", List.of(register, slot)));
             }
         }
     }
 
-    private Set<String> callArgumentSlots(List<String> lines, Region region) {
+    private Set<String> callArgumentSlots(MipsFunction function) {
         Set<String> result = new HashSet<>();
-        Set<String> recent = new HashSet<>();
-        for (int i = region.start(); i < region.end(); i++) {
-            String line = lines.get(i).trim();
-            if (MipsAssembly.isLabel(line)) {
-                recent.clear();
-                continue;
-            }
-            var parsed = MipsInstruction.parse(line);
-            if (parsed.isEmpty()) {
-                continue;
-            }
-            MipsInstruction instruction = parsed.get();
-            if (instruction.opcode().equals("jal")) {
-                result.addAll(recent);
-                recent.clear();
-                continue;
-            }
-            String slot = instruction.directWordSlot();
-            if (slot != null && instruction.opcode().equals("sw")) {
-                recent.add(slot);
+        for (MipsBasicBlock block : function.blocks()) {
+            Set<String> recent = new HashSet<>();
+            for (MipsInstruction instruction : block.instructions()) {
+                if (instruction.opcode().equals("jal")) {
+                    result.addAll(recent);
+                    recent.clear();
+                    continue;
+                }
+                String slot = instruction.directWordSlot();
+                if (slot != null && instruction.opcode().equals("sw")) {
+                    recent.add(slot);
+                }
             }
         }
         return result;
     }
 
-    private Map<Integer, Integer> loopDepths(List<String> lines, Region region) {
+    private Map<MipsInstruction, Integer> loopDepths(MipsFunction function) {
+        List<MipsInstruction> flat = new ArrayList<>();
         Map<String, Integer> labels = new HashMap<>();
-        for (int i = region.start(); i < region.end(); i++) {
-            if (MipsAssembly.isLabel(lines.get(i))) {
-                labels.put(MipsAssembly.labelName(lines.get(i)), i);
-            }
+        for (MipsBasicBlock block : function.blocks()) {
+            labels.put(block.label(), flat.size());
+            flat.addAll(block.instructions());
         }
-        Map<Integer, Integer> depths = new HashMap<>();
-        for (int i = region.start(); i < region.end(); i++) {
-            var parsed = MipsInstruction.parse(lines.get(i));
-            if (parsed.isEmpty()) {
-                continue;
-            }
-            MipsInstruction instruction = parsed.get();
+        Map<MipsInstruction, Integer> depths = new IdentityHashMap<>();
+        for (int i = 0; i < flat.size(); i++) {
+            MipsInstruction instruction = flat.get(i);
             boolean branch = instruction.opcode().equals("bne") || instruction.opcode().equals("beq");
             if (!instruction.opcode().equals("j") && !branch) {
                 continue;
@@ -352,131 +314,68 @@ public final class MipsGraphColoringPass implements OptPass<String> {
                 continue;
             }
             for (int current = target; current <= i; current++) {
-                depths.merge(current, 1, Integer::sum);
+                depths.merge(flat.get(current), 1, Integer::sum);
             }
         }
         return depths;
     }
 
-    private List<Block> findBlocks(List<String> lines, Region region) {
-        List<Integer> labels = new ArrayList<>();
-        for (int i = region.start(); i < region.end(); i++) {
-            if (MipsAssembly.isLabel(lines.get(i))) {
-                labels.add(i);
-            }
-        }
-        List<Block> blocks = new ArrayList<>();
+    private List<List<Integer>> findSuccessors(List<MipsBasicBlock> blocks) {
         Map<String, Integer> indices = new HashMap<>();
-        for (int i = 0; i < labels.size(); i++) {
-            int start = labels.get(i);
-            int end = i + 1 < labels.size() ? labels.get(i + 1) : region.end();
-            indices.put(MipsAssembly.labelName(lines.get(start)), i);
-            blocks.add(new Block(start, end));
+        List<List<Integer>> result = new ArrayList<>();
+        for (int i = 0; i < blocks.size(); i++) {
+            indices.put(blocks.get(i).label(), i);
+            result.add(new ArrayList<>());
         }
         for (int i = 0; i < blocks.size(); i++) {
-            Block block = blocks.get(i);
-            int last = lastInstruction(lines, block);
-            int previous = previousInstruction(lines, block, last);
-            if (last < 0) {
+            List<MipsInstruction> instructions = blocks.get(i).instructions();
+            if (instructions.isEmpty()) {
                 if (i + 1 < blocks.size()) {
-                    block.successors.add(i + 1);
+                    result.get(i).add(i + 1);
                 }
                 continue;
             }
-            var parsed = MipsInstruction.parse(lines.get(last));
-            if (parsed.isEmpty()) {
+            int lastIndex = instructions.size() - 1;
+            MipsInstruction last = instructions.get(lastIndex);
+            if (last.opcode().equals("jr")) {
                 continue;
             }
-            MipsInstruction instruction = parsed.get();
-            if (instruction.opcode().equals("jr")) {
-                continue;
-            }
-            if (instruction.opcode().equals("j")) {
-                addSuccessor(block, indices, instruction.operands().get(0));
-                if (previous >= 0) {
-                    MipsInstruction.parse(lines.get(previous)).filter(MipsGraphColoringPass::isBranch)
-                            .ifPresent(branch -> addSuccessor(block, indices, branch.operands().get(2)));
+            if (last.opcode().equals("j")) {
+                addSuccessor(result.get(i), indices, last.operands().get(0));
+                if (lastIndex > 0) {
+                    MipsInstruction previous = instructions.get(lastIndex - 1);
+                    if (isBranch(previous)) {
+                        addSuccessor(result.get(i), indices, previous.operands().get(2));
+                    }
                 }
                 continue;
             }
-            if (isBranch(instruction)) {
-                addSuccessor(block, indices, instruction.operands().get(2));
+            if (isBranch(last)) {
+                addSuccessor(result.get(i), indices, last.operands().get(2));
             }
             if (i + 1 < blocks.size()) {
-                block.successors.add(i + 1);
+                result.get(i).add(i + 1);
             }
         }
-        return blocks;
+        return result;
     }
 
-    private static boolean isBranch(MipsInstruction instruction) {
+    private boolean isBranch(MipsInstruction instruction) {
         return instruction.opcode().equals("bne") || instruction.opcode().equals("beq");
     }
 
-    private void addSuccessor(Block block, Map<String, Integer> indices, String target) {
+    private void addSuccessor(List<Integer> successors, Map<String, Integer> indices, String target) {
         Integer successor = indices.get(target);
-        if (successor != null && !block.successors.contains(successor)) {
-            block.successors.add(successor);
+        if (successor != null && !successors.contains(successor)) {
+            successors.add(successor);
         }
     }
 
-    private int lastInstruction(List<String> lines, Block block) {
-        for (int i = block.end - 1; i > block.start; i--) {
-            if (MipsInstruction.parse(lines.get(i)).isPresent()) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    private int previousInstruction(List<String> lines, Block block, int before) {
-        for (int i = before - 1; i > block.start; i--) {
-            if (MipsInstruction.parse(lines.get(i)).isPresent()) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    private List<Region> findRegions(List<String> lines) {
-        List<Integer> starts = new ArrayList<>();
-        for (int i = 0; i < lines.size(); i++) {
-            if (!MipsAssembly.isLabel(lines.get(i))) {
-                continue;
-            }
-            int next = nextInstruction(lines, i + 1);
-            var parsed = next < 0 ? null : MipsInstruction.parse(lines.get(next));
-            if (next >= 0 && parsed.isPresent() && parsed.get().opcode().equals("addiu")
-                    && parsed.get().operands().get(0).equals("$sp")
-                    && parsed.get().operands().get(1).equals("$sp")
-                    && parsed.get().operands().get(2).startsWith("-")) {
-                starts.add(i);
-            }
-        }
-        List<Region> regions = new ArrayList<>();
-        for (int i = 0; i < starts.size(); i++) {
-            int start = starts.get(i);
-            int end = i + 1 < starts.size() ? starts.get(i + 1) : lines.size();
-            int prologue = -1;
-            for (int current = start + 1; current < end; current++) {
-                if (lines.get(current).trim().equals("move $fp, $sp")) {
-                    prologue = current;
-                    break;
-                }
-            }
-            if (prologue >= 0) {
-                regions.add(new Region(start, end, prologue));
-            }
-        }
-        return regions;
-    }
-
-    private int frameSize(List<String> lines, Region region) {
-        int next = nextInstruction(lines, region.start() + 1);
-        if (next >= 0) {
-            var parsed = MipsInstruction.parse(lines.get(next));
-            if (parsed.isPresent() && parsed.get().opcode().equals("addiu")) {
-                return -Integer.parseInt(parsed.get().operands().get(2));
+    private int frameSize(MipsFunction function) {
+        if (!function.blocks().isEmpty() && !function.blocks().get(0).instructions().isEmpty()) {
+            MipsInstruction instruction = function.blocks().get(0).instructions().get(0);
+            if (instruction.opcode().equals("addiu")) {
+                return -Integer.parseInt(instruction.operands().get(2));
             }
         }
         return Integer.MAX_VALUE;
@@ -485,14 +384,5 @@ public final class MipsGraphColoringPass implements OptPass<String> {
     private int slotOffset(String slot) {
         int left = slot.indexOf('(');
         return left < 0 ? Integer.MAX_VALUE : Integer.parseInt(slot.substring(0, left));
-    }
-
-    private int nextInstruction(List<String> lines, int start) {
-        for (int i = start; i < lines.size(); i++) {
-            if (!lines.get(i).isBlank()) {
-                return i;
-            }
-        }
-        return -1;
     }
 }

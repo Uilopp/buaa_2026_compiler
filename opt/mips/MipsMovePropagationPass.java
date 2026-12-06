@@ -2,61 +2,63 @@ package opt.mips;
 
 import opt.OptConfig;
 import opt.OptPass;
-import opt.mips.model.MipsAssembly;
+import opt.mips.model.MipsBasicBlock;
+import opt.mips.model.MipsFunction;
 import opt.mips.model.MipsInstruction;
+import opt.mips.model.MipsModule;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-// 基本块内寄存器别名传播 删除临时寄存器上的死 move
-public final class MipsMovePropagationPass implements OptPass<String> {
+// 基本块内寄存器别名传播，删除临时寄存器上的死 move
+public final class MipsMovePropagationPass implements OptPass<MipsModule> {
     @Override
     public String name() {
         return "MIPS 寄存器别名传播";
     }
 
     @Override
-    public String run(String input, OptConfig config) {
-        List<String> result = new ArrayList<>();
-        List<String> segment = new ArrayList<>();
-        for (String raw : MipsAssembly.lines(input)) {
-            String line = raw.trim();
-            if (MipsAssembly.isLabel(line) || MipsAssembly.isDirective(line)) {
-                result.addAll(optimizeSegment(segment));
-                segment.clear();
-                result.add(raw);
-                continue;
+    public MipsModule run(MipsModule input, OptConfig config) {
+        List<MipsFunction> functions = new ArrayList<>();
+        for (MipsFunction function : input.functions()) {
+            List<MipsBasicBlock> blocks = new ArrayList<>();
+            for (MipsBasicBlock block : function.blocks()) {
+                blocks.add(optimizeBlock(block));
             }
-            segment.add(raw);
-            if (MipsInstruction.parse(line).map(MipsInstruction::isControlBoundary).orElse(false)) {
+            functions.add(function.withBlocks(blocks));
+        }
+        return input.withFunctions(functions);
+    }
+
+    private MipsBasicBlock optimizeBlock(MipsBasicBlock block) {
+        List<MipsInstruction> result = new ArrayList<>();
+        List<MipsInstruction> segment = new ArrayList<>();
+        for (MipsInstruction instruction : block.instructions()) {
+            segment.add(instruction);
+            if (instruction.isControlBoundary()) {
                 result.addAll(optimizeSegment(segment));
                 segment.clear();
             }
         }
         result.addAll(optimizeSegment(segment));
-        return MipsAssembly.text(result);
+        return block.withInstructions(result);
     }
 
-    private List<String> optimizeSegment(List<String> segment) {
+    private List<MipsInstruction> optimizeSegment(List<MipsInstruction> segment) {
         Map<String, String> aliases = new HashMap<>();
-        List<String> forwarded = new ArrayList<>();
-        for (String raw : segment) {
-            var parsed = MipsInstruction.parse(raw);
-            if (parsed.isEmpty()) {
-                forwarded.add(raw);
-                continue;
-            }
-            MipsInstruction instruction = parsed.get();
+        List<MipsInstruction> forwarded = new ArrayList<>();
+        for (MipsInstruction instruction : segment) {
             if (instruction.opcode().equals("move")) {
                 String source = resolve(instruction.operands().get(1), aliases);
                 String destination = instruction.operands().get(0);
                 invalidate(destination, aliases);
                 if (!destination.equals(source)) {
-                    forwarded.add(new MipsInstruction("move", List.of(destination, source)).format());
+                    forwarded.add(new MipsInstruction("move", List.of(destination, source)));
                     if (isScratch(destination)) {
                         aliases.put(destination, source);
                     }
@@ -64,7 +66,7 @@ public final class MipsMovePropagationPass implements OptPass<String> {
                 continue;
             }
             MipsInstruction rewritten = rewriteReads(instruction, aliases);
-            forwarded.add(rewritten.format());
+            forwarded.add(rewritten);
             for (String write : rewritten.writeRegisters()) {
                 invalidate(write, aliases);
             }
@@ -72,21 +74,16 @@ public final class MipsMovePropagationPass implements OptPass<String> {
         return removeDeadMoves(forwarded);
     }
 
-    private List<String> removeDeadMoves(List<String> input) {
-        List<String> result = new ArrayList<>();
+    private List<MipsInstruction> removeDeadMoves(List<MipsInstruction> input) {
+        List<MipsInstruction> result = new ArrayList<>();
         Set<String> live = new HashSet<>();
         for (int i = input.size() - 1; i >= 0; i--) {
-            var parsed = MipsInstruction.parse(input.get(i));
-            if (parsed.isEmpty()) {
-                result.add(0, input.get(i));
-                continue;
-            }
-            MipsInstruction instruction = parsed.get();
+            MipsInstruction instruction = input.get(i);
             if (instruction.opcode().equals("move") && isScratch(instruction.operands().get(0))
                     && !live.contains(instruction.operands().get(0))) {
                 continue;
             }
-            result.add(0, input.get(i));
+            result.add(instruction);
             instruction.writeRegisters().forEach(live::remove);
             for (String read : instruction.readRegisters()) {
                 if (isScratch(read)) {
@@ -94,6 +91,7 @@ public final class MipsMovePropagationPass implements OptPass<String> {
                 }
             }
         }
+        Collections.reverse(result);
         return result;
     }
 

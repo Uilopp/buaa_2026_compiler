@@ -2,18 +2,17 @@ package opt.mips;
 
 import opt.OptConfig;
 import opt.OptPass;
-import opt.mips.model.MipsAssembly;
+import opt.mips.model.MipsBasicBlock;
+import opt.mips.model.MipsFunction;
 import opt.mips.model.MipsInstruction;
+import opt.mips.model.MipsModule;
 
 import java.util.ArrayList;
 import java.util.List;
 
 // 对常量行程、单基本块的小循环做完全展开；所有条件无法证明时保持原循环
-public final class MipsLoopUnrollPass implements OptPass<String> {
-    private record Block(int start, int end, String label) {
-    }
-
-    private record Loop(Block header, Block latch, int condition, int jump,
+public final class MipsLoopUnrollPass implements OptPass<MipsModule> {
+    private record Loop(int header, int latch, int condition, int jump,
                         int latchCondition, int latchJump, int testStart,
                         String slot, int initial, int bound) {
     }
@@ -24,10 +23,10 @@ public final class MipsLoopUnrollPass implements OptPass<String> {
     }
 
     @Override
-    public String run(String input, OptConfig config) {
-        String result = input;
+    public MipsModule run(MipsModule input, OptConfig config) {
+        MipsModule result = input;
         while (true) {
-            String expanded = expandOnce(result);
+            MipsModule expanded = expandOnce(result);
             if (expanded == null) {
                 return result;
             }
@@ -35,56 +34,69 @@ public final class MipsLoopUnrollPass implements OptPass<String> {
         }
     }
 
-    private String expandOnce(String input) {
-        List<String> lines = MipsAssembly.lines(input);
-        List<Block> blocks = findBlocks(lines);
-        for (Block header : blocks) {
-            int jump = lastInstruction(lines, header);
-            int condition = previousInstruction(lines, header, jump);
-            if (jump < 0 || condition < 0 || !isOpcode(lines, jump, "j")
-                    || !isOpcode(lines, condition, "bne")) {
+    private MipsModule expandOnce(MipsModule input) {
+        for (int functionIndex = 0; functionIndex < input.functions().size(); functionIndex++) {
+            MipsFunction function = input.functions().get(functionIndex);
+            MipsFunction expanded = expandFunctionOnce(function);
+            if (expanded != null) {
+                return input.replaceFunction(functionIndex, expanded);
+            }
+        }
+        return null;
+    }
+
+    private MipsFunction expandFunctionOnce(MipsFunction function) {
+        List<MipsBasicBlock> blocks = function.blocks();
+        for (int headerIndex = 0; headerIndex < blocks.size(); headerIndex++) {
+            List<MipsInstruction> header = blocks.get(headerIndex).instructions();
+            int jump = header.size() - 1;
+            int condition = jump - 1;
+            if (condition < 0 || !isOpcode(header, jump, "j") || !isOpcode(header, condition, "bne")) {
                 continue;
             }
-            String bodyLabel = operand(lines, condition, 2);
-            String exitLabel = operand(lines, jump, 0);
-            Block latch = blockOfLabel(blocks, bodyLabel);
-            if (latch == null || latch.start() <= header.start()) {
+            String bodyLabel = header.get(condition).operands().get(2);
+            String exitLabel = header.get(jump).operands().get(0);
+            int latchIndex = blockOfLabel(blocks, bodyLabel);
+            if (latchIndex <= headerIndex) {
                 continue;
             }
-            int latchJump = lastInstruction(lines, latch);
-            int latchCondition = previousInstruction(lines, latch, latchJump);
-            if (latchJump < 0 || latchCondition < 0 || !isOpcode(lines, latchCondition, "bne")
-                    || !isOpcode(lines, latchJump, "j")
-                    || !operand(lines, latchCondition, 2).equals(bodyLabel)
-                    || !operand(lines, latchJump, 0).equals(exitLabel)) {
+            List<MipsInstruction> latch = blocks.get(latchIndex).instructions();
+            int latchJump = latch.size() - 1;
+            int latchCondition = latchJump - 1;
+            if (latchCondition < 0 || !isOpcode(latch, latchCondition, "bne")
+                    || !isOpcode(latch, latchJump, "j")
+                    || !latch.get(latchCondition).operands().get(2).equals(bodyLabel)
+                    || !latch.get(latchJump).operands().get(0).equals(exitLabel)) {
                 continue;
             }
-            int testSize = condition - header.start() - 1;
+            int testSize = condition;
             int testStart = latchCondition - testSize;
-            if (testSize <= 0 || testStart < latch.start() + 1
-                    || !sameInstructions(lines, header.start() + 1, testStart, testSize)) {
+            if (testSize <= 0 || testStart < 0
+                    || !sameInstructions(header, 0, latch, testStart, testSize)) {
                 continue;
             }
-            Loop loop = analyze(lines, header, latch, condition, jump,
+            Loop loop = analyze(function, headerIndex, latchIndex, condition, jump,
                     latchCondition, latchJump, testStart);
             if (loop == null) {
                 continue;
             }
             long trip = (long) loop.bound() - loop.initial();
-            int bodySize = loop.testStart() - latch.start() - 1;
+            int bodySize = loop.testStart();
             if (trip < 0 || trip > 8 || bodySize <= 0 || bodySize > 12 || trip * bodySize > 64) {
                 continue;
             }
-            return expand(lines, loop, (int) trip, exitLabel);
+            return expand(function, loop, (int) trip, exitLabel);
         }
         return null;
     }
 
-    private Loop analyze(List<String> lines, Block header, Block latch, int condition, int jump,
-                         int latchCondition, int latchJump, int testStart) {
+    private Loop analyze(MipsFunction function, int headerIndex, int latchIndex,
+                         int condition, int jump, int latchCondition, int latchJump, int testStart) {
+        List<MipsInstruction> header = function.blocks().get(headerIndex).instructions();
+        List<MipsInstruction> latch = function.blocks().get(latchIndex).instructions();
         int compare = -1;
-        for (int i = condition - 1; i > header.start(); i--) {
-            if (isOpcode(lines, i, "slt")) {
+        for (int i = condition - 1; i >= 0; i--) {
+            if (header.get(i).opcode().equals("slt")) {
                 compare = i;
                 break;
             }
@@ -92,16 +104,12 @@ public final class MipsLoopUnrollPass implements OptPass<String> {
         if (compare < 0) {
             return null;
         }
-        String left = operand(lines, compare, 1);
-        String right = operand(lines, compare, 2);
+        String left = header.get(compare).operands().get(1);
+        String right = header.get(compare).operands().get(2);
         String slot = null;
         Integer bound = null;
-        for (int i = header.start() + 1; i < condition; i++) {
-            var parsed = MipsInstruction.parse(lines.get(i));
-            if (parsed.isEmpty()) {
-                continue;
-            }
-            MipsInstruction instruction = parsed.get();
+        for (int i = 0; i < condition; i++) {
+            MipsInstruction instruction = header.get(i);
             if (instruction.opcode().equals("lw") && instruction.operands().get(0).equals(left)) {
                 slot = instruction.directWordSlot();
             }
@@ -109,22 +117,18 @@ public final class MipsLoopUnrollPass implements OptPass<String> {
                 bound = Integer.valueOf(instruction.operands().get(1));
             }
         }
-        if (slot == null || bound == null || !hasUnitIncrement(lines, latch.start() + 1, testStart, slot)) {
+        if (slot == null || bound == null || !hasUnitIncrement(latch, 0, testStart, slot)) {
             return null;
         }
-        Integer initial = initialValue(lines, header.start(), slot);
-        return initial == null ? null : new Loop(header, latch, condition, jump,
+        Integer initial = initialValue(function, headerIndex, slot);
+        return initial == null ? null : new Loop(headerIndex, latchIndex, condition, jump,
                 latchCondition, latchJump, testStart, slot, initial, bound);
     }
 
-    private boolean hasUnitIncrement(List<String> lines, int start, int end, String slot) {
+    private boolean hasUnitIncrement(List<MipsInstruction> instructions, int start, int end, String slot) {
         boolean found = false;
         for (int i = start; i < end; i++) {
-            var parsed = MipsInstruction.parse(lines.get(i));
-            if (parsed.isEmpty()) {
-                continue;
-            }
-            MipsInstruction instruction = parsed.get();
+            MipsInstruction instruction = instructions.get(i);
             String direct = instruction.directWordSlot();
             if (instruction.opcode().equals("sw") && slot.equals(direct)) {
                 if (found) {
@@ -132,12 +136,14 @@ public final class MipsLoopUnrollPass implements OptPass<String> {
                 }
                 int previous = i - 1;
                 int load = i - 2;
-                if (previous < start || load < start || !isOpcode(lines, previous, "addiu")
-                        || !isOpcode(lines, load, "lw")
-                        || !operand(lines, previous, 2).equals("1")
-                        || !operand(lines, load, 0).equals(operand(lines, previous, 1))
-                        || !slot.equals(MipsInstruction.parse(lines.get(load)).get().directWordSlot())
-                        || !operand(lines, previous, 0).equals(instruction.operands().get(0))) {
+                if (previous < start || load < start || !isOpcode(instructions, previous, "addiu")
+                        || !isOpcode(instructions, load, "lw")
+                        || !instructions.get(previous).operands().get(2).equals("1")
+                        || !instructions.get(load).operands().get(0)
+                        .equals(instructions.get(previous).operands().get(1))
+                        || !slot.equals(instructions.get(load).directWordSlot())
+                        || !instructions.get(previous).operands().get(0)
+                        .equals(instruction.operands().get(0))) {
                     return false;
                 }
                 found = true;
@@ -149,58 +155,60 @@ public final class MipsLoopUnrollPass implements OptPass<String> {
         return found;
     }
 
-    private Integer initialValue(List<String> lines, int before, String slot) {
-        int functionStart = 0;
-        for (int i = before - 1; i >= 0; i--) {
-            if (MipsAssembly.isLabel(lines.get(i)) && !MipsAssembly.labelName(lines.get(i)).contains("__")) {
-                functionStart = i;
-                break;
-            }
+    private Integer initialValue(MipsFunction function, int headerIndex, String slot) {
+        List<MipsInstruction> before = new ArrayList<>();
+        for (int i = 0; i < headerIndex; i++) {
+            before.addAll(function.blocks().get(i).instructions());
         }
-        for (int i = before - 1; i > functionStart; i--) {
-            var store = MipsInstruction.parse(lines.get(i));
-            if (store.isEmpty() || !store.get().opcode().equals("sw")
-                    || !slot.equals(store.get().directWordSlot())) {
+        for (int i = before.size() - 1; i >= 0; i--) {
+            MipsInstruction store = before.get(i);
+            if (!store.opcode().equals("sw") || !slot.equals(store.directWordSlot())) {
                 continue;
             }
-            var constant = MipsInstruction.parse(lines.get(i - 1));
-            if (constant.isPresent() && constant.get().opcode().equals("li")
-                    && constant.get().operands().get(0).equals(store.get().operands().get(0))) {
-                return Integer.valueOf(constant.get().operands().get(1));
+            if (i > 0) {
+                MipsInstruction constant = before.get(i - 1);
+                if (constant.opcode().equals("li")
+                        && constant.operands().get(0).equals(store.operands().get(0))) {
+                    return Integer.valueOf(constant.operands().get(1));
+                }
             }
             return null;
         }
         return null;
     }
 
-    private String expand(List<String> lines, Loop loop, int trip, String exitLabel) {
-        List<String> body = new ArrayList<>(lines.subList(loop.latch().start() + 1, loop.testStart()));
-        List<String> result = new ArrayList<>();
-        for (int i = 0; i < lines.size();) {
-            if (i == loop.condition()) {
-                result.add(new MipsInstruction("j", List.of(trip == 0 ? exitLabel
-                        : loop.latch().label())).format());
-                i = loop.jump() + 1;
-                continue;
-            }
-            if (i == loop.latch().start() + 1) {
+    private MipsFunction expand(MipsFunction function, Loop loop, int trip, String exitLabel) {
+        List<MipsBasicBlock> result = new ArrayList<>();
+        List<MipsInstruction> body = function.blocks().get(loop.latch()).instructions()
+                .subList(0, loop.testStart());
+        for (int blockIndex = 0; blockIndex < function.blocks().size(); blockIndex++) {
+            MipsBasicBlock block = function.blocks().get(blockIndex);
+            if (blockIndex == loop.header()) {
+                List<MipsInstruction> instructions = new ArrayList<>(
+                        block.instructions().subList(0, loop.condition()));
+                instructions.add(new MipsInstruction("j", List.of(trip == 0 ? exitLabel
+                        : function.blocks().get(loop.latch()).label())));
+                result.add(block.withInstructions(instructions));
+            } else if (blockIndex == loop.latch()) {
+                List<MipsInstruction> instructions = new ArrayList<>();
                 if (trip > 0) {
                     for (int iteration = 0; iteration < trip; iteration++) {
-                        result.addAll(body);
+                        instructions.addAll(body);
                     }
-                    result.add(new MipsInstruction("j", List.of(exitLabel)).format());
+                    instructions.add(new MipsInstruction("j", List.of(exitLabel)));
                 }
-                i = loop.latch().end();
-                continue;
+                result.add(block.withInstructions(instructions));
+            } else {
+                result.add(block);
             }
-            result.add(lines.get(i++));
         }
-        return MipsAssembly.text(result);
+        return function.withBlocks(result);
     }
 
-    private boolean sameInstructions(List<String> lines, int left, int right, int size) {
+    private boolean sameInstructions(List<MipsInstruction> left, int leftStart,
+                                     List<MipsInstruction> right, int rightStart, int size) {
         for (int i = 0; i < size; i++) {
-            if (!lines.get(left + i).equals(lines.get(right + i))) {
+            if (!left.get(leftStart + i).equals(right.get(rightStart + i))) {
                 return false;
             }
         }
@@ -212,52 +220,13 @@ public final class MipsLoopUnrollPass implements OptPass<String> {
         return opcode.equals("j") || opcode.equals("jr") || opcode.equals("bne") || opcode.equals("beq");
     }
 
-    private boolean isOpcode(List<String> lines, int index, String opcode) {
-        return index >= 0 && MipsInstruction.parse(lines.get(index))
-                .filter(instruction -> instruction.opcode().equals(opcode)).isPresent();
+    private boolean isOpcode(List<MipsInstruction> instructions, int index, String opcode) {
+        return index >= 0 && index < instructions.size() && instructions.get(index).opcode().equals(opcode);
     }
 
-    private String operand(List<String> lines, int index, int operand) {
-        return MipsInstruction.parse(lines.get(index)).get().operands().get(operand);
-    }
-
-    private Block blockOfLabel(List<Block> blocks, String label) {
-        for (Block block : blocks) {
-            if (block.label().equals(label)) {
-                return block;
-            }
-        }
-        return null;
-    }
-
-    private List<Block> findBlocks(List<String> lines) {
-        List<Block> result = new ArrayList<>();
-        List<Integer> labels = new ArrayList<>();
-        for (int i = 0; i < lines.size(); i++) {
-            if (MipsAssembly.isLabel(lines.get(i))) {
-                labels.add(i);
-            }
-        }
-        for (int i = 0; i < labels.size(); i++) {
-            int start = labels.get(i);
-            int end = i + 1 < labels.size() ? labels.get(i + 1) : lines.size();
-            result.add(new Block(start, end, MipsAssembly.labelName(lines.get(start))));
-        }
-        return result;
-    }
-
-    private int lastInstruction(List<String> lines, Block block) {
-        for (int i = block.end - 1; i > block.start; i--) {
-            if (MipsInstruction.parse(lines.get(i)).isPresent()) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    private int previousInstruction(List<String> lines, Block block, int before) {
-        for (int i = before - 1; i > block.start; i--) {
-            if (MipsInstruction.parse(lines.get(i)).isPresent()) {
+    private int blockOfLabel(List<MipsBasicBlock> blocks, String label) {
+        for (int i = 0; i < blocks.size(); i++) {
+            if (blocks.get(i).label().equals(label)) {
                 return i;
             }
         }

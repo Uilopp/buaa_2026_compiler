@@ -28,8 +28,8 @@ java -cp <源码根目录>/build/classes Compiler
 
 存在前端错误时输出 `error.txt`；正确程序输出 `llvm_ir.txt` 和 `mips.txt`。编译器不读取标准输入，MIPS 输入输出由生成程序通过 MARS syscall 完成。
 
-## 优化与后续方向
+## 优化与结构
 
 优化开关集中在 `opt/OptConfig.java`，执行顺序由 `opt/OptPipeline.java` 管理。当前包括 Mem2Reg、GVN、LICM、内联、强度削减、窥孔优化和寄存器分配。
 
-后续优先把 MIPS 文本改成 `Module / Function / BasicBlock / Instruction` 结构，一次解析后供全部 Pass 复用；同时收敛循环旋转的重复扫描，并为不动点迭代设置预算。
+MIPS 采用 `MipsModule / MipsFunction / MipsBasicBlock / MipsInstruction` 结构。后端文本在优化入口只解析一次，各 Pass 直接传递模块对象，结束后统一打印。后续重点是收敛循环旋转的重复 CFG 扫描，并为 IR 不动点迭代设置预算。
