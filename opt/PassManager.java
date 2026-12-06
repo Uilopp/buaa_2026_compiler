@@ -15,6 +15,10 @@ public final class PassManager<T> {
         return this;
     }
 
+    public boolean isEmpty() {
+        return passes.isEmpty();
+    }
+
     public T run(T input, OptConfig config) {
         T result = input;
         for (OptPass<T> pass : passes) {

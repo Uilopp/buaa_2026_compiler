@@ -16,6 +16,10 @@ public final class OptConfig {
     // IR 校验开关由 Compiler.java 集中设置
     public static final boolean VERIFY_IR = Boolean.getBoolean("compiler.verify");
 
+    // 不动点优化预算；达到上限时保留最近一次合法 IR
+    public static final int IR_PROPAGATE_MAX_ROUNDS = 8;
+    public static final int IR_GVN_MAX_ROUNDS = 4;
+
     // IR 优化
     public static final boolean IR_CONSTANT_FOLDING = true;
     public static final boolean IR_INST_COMBINE = true;

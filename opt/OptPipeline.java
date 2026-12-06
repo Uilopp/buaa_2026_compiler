@@ -58,13 +58,13 @@ public final class OptPipeline {
         if (config.enabled(OptFlag.IR_LOCAL_MEMORY_OPTIMIZATION)) {
             preSsa.add(new LocalMemoryOptPass());
         }
-        IrModule result = propagate(preSsa.run(input, config), config);
+        IrModule result = runIrGroup(input, config, preSsa, false);
 
         PassManager<IrModule> ssa = new PassManager<>();
         if (config.enabled(OptFlag.IR_MEM2REG)) {
             ssa.add(new Mem2RegPass());
         }
-        result = propagate(ssa.run(result, config), config);
+        result = runIrGroup(result, config, ssa, false);
         result = cleanup(result, config);
 
         PassManager<IrModule> arithmetic = new PassManager<>();
@@ -74,22 +74,19 @@ public final class OptPipeline {
         if (config.enabled(OptFlag.IR_LOCAL_CSE)) {
             arithmetic.add(new LocalCsePass());
         }
-        result = propagate(arithmetic.run(result, config), config);
-        result = valueNumbering(result, config);
+        result = runIrGroup(result, config, arithmetic, true);
 
         PassManager<IrModule> memory = new PassManager<>();
         if (config.enabled(OptFlag.IR_GLOBAL_MEMORY_OPTIMIZATION)) {
             memory.add(new GlobalMemoryOptimizationPass());
         }
-        result = propagate(memory.run(result, config), config);
-        result = valueNumbering(result, config);
+        result = runIrGroup(result, config, memory, true);
 
         PassManager<IrModule> lateSpecialization = new PassManager<>();
         if (config.enabled(OptFlag.IR_FUNCTION_SPECIALIZATION)) {
             lateSpecialization.add(new FunctionSpecializationPass());
         }
-        result = propagate(lateSpecialization.run(result, config), config);
-        result = valueNumbering(result, config);
+        result = runIrGroup(result, config, lateSpecialization, true);
 
         PassManager<IrModule> loop = new PassManager<>();
         if (config.enabled(OptFlag.IR_LICM)) {
@@ -98,15 +95,23 @@ public final class OptPipeline {
         if (config.enabled(OptFlag.IR_SIMPLIFY_CFG)) {
             loop.add(new SimplifyCfgPass());
         }
-        result = propagate(loop.run(result, config), config);
-        result = valueNumbering(result, config);
+        result = runIrGroup(result, config, loop, true);
 
         PassManager<IrModule> motion = new PassManager<>();
         if (config.enabled(OptFlag.IR_GCM)) {
             motion.add(new GlobalCodeMotionPass());
         }
-        result = propagate(motion.run(result, config), config);
+        result = runIrGroup(result, config, motion, false);
         return cleanup(result, config);
+    }
+
+    private static IrModule runIrGroup(IrModule input, OptConfig config,
+                                       PassManager<IrModule> group, boolean withValueNumbering) {
+        if (group.isEmpty()) {
+            return input;
+        }
+        IrModule result = propagate(group.run(input, config), config);
+        return withValueNumbering ? valueNumbering(result, config) : result;
     }
 
     private static IrModule valueNumbering(IrModule input, OptConfig config) {
@@ -114,7 +119,7 @@ public final class OptPipeline {
             return input;
         }
         IrModule result = input;
-        for (int round = 0; round < 32; round++) {
+        for (int round = 0; round < OptConfig.IR_GVN_MAX_ROUNDS; round++) {
             PassManager<IrModule> manager = new PassManager<>();
             manager.add(new GlobalValueNumberingPass());
             IrModule next = propagate(manager.run(result, config), config);
@@ -148,14 +153,18 @@ public final class OptPipeline {
         if (config.enabled(OptFlag.IR_COPY_PROPAGATION)) {
             manager.add(new CopyPropagationPass());
         }
+        if (manager.isEmpty()) {
+            return input;
+        }
         IrModule result = input;
-        while (true) {
+        for (int round = 0; round < OptConfig.IR_PROPAGATE_MAX_ROUNDS; round++) {
             IrModule next = manager.run(result, config);
             if (IrTransforms.sameShape(result, next)) {
                 return next;
             }
             result = next;
         }
+        return result;
     }
 
     public static String optimizeMips(String input, OptConfig config) {
