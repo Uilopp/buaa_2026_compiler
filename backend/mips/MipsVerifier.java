@@ -65,11 +65,9 @@ public final class MipsVerifier {
                     }
                 }
             }
-            if (prologues != 1) {
-                throw new IllegalStateException(function.name() + " 应有且仅有一个 prologue 标记");
-            }
-            if (!function.name().equals("main") && epilogues == 0) {
-                throw new IllegalStateException(function.name() + " 缺少 epilogue 标记");
+            // 固定栈帧直接相对 sp 寻址，不再依赖 fp 搬运指令作为边界标记。
+            if (prologues > 1) {
+                throw new IllegalStateException(function.name() + " 含有多个 prologue 标记");
             }
         }
     }
@@ -116,7 +114,7 @@ public final class MipsVerifier {
                     shape(instruction, Reg.class, Reg.class, Imm.class);
             case ADDU, SUBU, XOR, AND, SLT, SLTU ->
                     shape(instruction, Reg.class, Reg.class, Reg.class);
-            case MULT, MULTU, DIV, DIVU -> shape(instruction, Reg.class, Reg.class);
+            case MULT, DIV, DIVU -> shape(instruction, Reg.class, Reg.class);
             case BNE, BEQ -> shape(instruction, Reg.class, Reg.class, LabelRef.class);
             case J, JAL -> shape(instruction, LabelRef.class);
             case JR, MFLO, MFHI -> shape(instruction, Reg.class);

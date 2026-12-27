@@ -17,4 +17,16 @@ public record IrConstant(IrType type, int value) implements IrValue {
     public String reference() {
         return type.isPointer() ? "null" : Integer.toString(value);
     }
+
+    public static boolean isZero(IrValue value) {
+        return value instanceof IrConstant constant && constant.value == 0;
+    }
+
+    public static boolean isOne(IrValue value) {
+        return value instanceof IrConstant constant && constant.value == 1;
+    }
+
+    public static IrConstant zero(IrType type) {
+        return new IrConstant(type, 0);
+    }
 }

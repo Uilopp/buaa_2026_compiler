@@ -3,7 +3,7 @@ package ir.model;
 import java.util.List;
 import java.util.Optional;
 
-public record IrBinary(IrRegister result, String opcode,
+public record IrBinary(IrRegister result, IrOpcode opcode,
                        IrValue left, IrValue right) implements IrInstruction {
     @Override
     public Optional<IrRegister> definition() {

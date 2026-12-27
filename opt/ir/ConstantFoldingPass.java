@@ -1,22 +1,22 @@
 package opt.ir;
 
 import ir.model.*;
-import opt.OptConfig;
-import opt.OptPass;
 import opt.ir.support.IrTransforms;
 
 import java.util.ArrayList;
 import java.util.List;
 
 // 常量折叠 代数恒等式和零偏移地址计算
-public final class ConstantFoldingPass implements OptPass<IrModule> {
+// 唯一会改写 CFG 的指令级 pass（分支常量化成跳转），因此用 moduleChanged/cfgChanged
+// 决定是否重建并修复 Phi 前驱；未变化时原样返回输入对象。
+public final class ConstantFoldingPass implements IrPass {
     @Override
     public String name() {
         return "IR 常量折叠";
     }
 
     @Override
-    public IrModule run(IrModule input, OptConfig config) {
+    public IrModule run(IrModule input, IrPassContext context) {
         List<IrFunction> functions = new ArrayList<>();
         boolean moduleChanged = false;
         for (IrFunction function : input.functions()) {
@@ -44,6 +44,11 @@ public final class ConstantFoldingPass implements OptPass<IrModule> {
         return moduleChanged ? IrTransforms.copyModule(input, functions) : input;
     }
 
+    @Override
+    public boolean preservesControlFlow(IrModule before, IrModule after, IrPassContext context) {
+        return IrTransforms.sameControlFlow(before, after);
+    }
+
     private IrInstruction fold(IrInstruction instruction) {
         if (instruction instanceof IrBinary binary) {
             if (binary.left() instanceof IrConstant left
@@ -54,40 +59,40 @@ public final class ConstantFoldingPass implements OptPass<IrModule> {
                             new IrConstant(binary.result().type(), value));
                 }
             }
-            if (binary.opcode().equals("add")) {
-                if (isZero(binary.left())) {
+            if (binary.opcode() == IrOpcode.ADD) {
+                if (IrConstant.isZero(binary.left())) {
                     return new IrMove(binary.result(), binary.right());
                 }
-                if (isZero(binary.right())) {
+                if (IrConstant.isZero(binary.right())) {
                     return new IrMove(binary.result(), binary.left());
                 }
             }
-            if (binary.opcode().equals("sub")) {
-                if (isZero(binary.right())) {
+            if (binary.opcode() == IrOpcode.SUB) {
+                if (IrConstant.isZero(binary.right())) {
                     return new IrMove(binary.result(), binary.left());
                 }
                 if (binary.left().equals(binary.right())) {
-                    return new IrMove(binary.result(), zero(binary.result().type()));
+                    return new IrMove(binary.result(), IrConstant.zero(binary.result().type()));
                 }
             }
-            if (binary.opcode().equals("mul")) {
-                if (isZero(binary.left()) || isZero(binary.right())) {
-                    return new IrMove(binary.result(), zero(binary.result().type()));
+            if (binary.opcode() == IrOpcode.MUL) {
+                if (IrConstant.isZero(binary.left()) || IrConstant.isZero(binary.right())) {
+                    return new IrMove(binary.result(), IrConstant.zero(binary.result().type()));
                 }
-                if (isOne(binary.left())) {
+                if (IrConstant.isOne(binary.left())) {
                     return new IrMove(binary.result(), binary.right());
                 }
-                if (isOne(binary.right())) {
+                if (IrConstant.isOne(binary.right())) {
                     return new IrMove(binary.result(), binary.left());
                 }
             }
-            if ((binary.opcode().equals("sdiv") || binary.opcode().equals("udiv"))
-                    && isOne(binary.right())) {
+            if ((binary.opcode() == IrOpcode.SDIV || binary.opcode() == IrOpcode.UDIV)
+                    && IrConstant.isOne(binary.right())) {
                 return new IrMove(binary.result(), binary.left());
             }
-            if ((binary.opcode().equals("srem") || binary.opcode().equals("urem"))
-                    && isOne(binary.right())) {
-                return new IrMove(binary.result(), zero(binary.result().type()));
+            if ((binary.opcode() == IrOpcode.SREM || binary.opcode() == IrOpcode.UREM)
+                    && IrConstant.isOne(binary.right())) {
+                return new IrMove(binary.result(), IrConstant.zero(binary.result().type()));
             }
         }
         if (instruction instanceof IrCompare compare
@@ -96,26 +101,25 @@ public final class ConstantFoldingPass implements OptPass<IrModule> {
             int a = left.value();
             int b = right.value();
             boolean value = switch (compare.predicate()) {
-                case "eq" -> a == b;
-                case "ne" -> a != b;
-                case "slt" -> a < b;
-                case "sgt" -> a > b;
-                case "sle" -> a <= b;
-                case "sge" -> a >= b;
-                case "ult" -> Integer.compareUnsigned(a, b) < 0;
-                case "ugt" -> Integer.compareUnsigned(a, b) > 0;
-                case "ule" -> Integer.compareUnsigned(a, b) <= 0;
-                case "uge" -> Integer.compareUnsigned(a, b) >= 0;
-                default -> throw new IllegalArgumentException("未知比较 " + compare.predicate());
+                case EQ -> a == b;
+                case NE -> a != b;
+                case SLT -> a < b;
+                case SGT -> a > b;
+                case SLE -> a <= b;
+                case SGE -> a >= b;
+                case ULT -> Integer.compareUnsigned(a, b) < 0;
+                case UGT -> Integer.compareUnsigned(a, b) > 0;
+                case ULE -> Integer.compareUnsigned(a, b) <= 0;
+                case UGE -> Integer.compareUnsigned(a, b) >= 0;
             };
             return new IrMove(compare.result(), new IrConstant(IrType.I1, value ? 1 : 0));
         }
         if (instruction instanceof IrCast cast && cast.value() instanceof IrConstant constant) {
             return new IrMove(cast.result(), new IrConstant(cast.targetType(), constant.value()));
         }
-        if (instruction instanceof IrGep gep && gep.indices().stream().allMatch(this::isZero)
+        if (instruction instanceof IrGep gep && gep.indices().stream().allMatch(IrConstant::isZero)
                 && !gep.pointer().type().equals(gep.result().type())) {
-            return new IrCast(gep.result(), "bitcast", gep.pointer(), gep.result().type());
+            return new IrCast(gep.result(), CastOpcode.BITCAST, gep.pointer(), gep.result().type());
         }
         if (instruction instanceof IrBranch branch
                 && branch.condition() instanceof IrConstant condition) {
@@ -124,40 +128,27 @@ public final class ConstantFoldingPass implements OptPass<IrModule> {
         return instruction;
     }
 
-    private Integer evaluate(String opcode, IrConstant left, IrConstant right) {
+    private Integer evaluate(IrOpcode opcode, IrConstant left, IrConstant right) {
         int a = left.value();
         int b = right.value();
-        if ((opcode.equals("sdiv") || opcode.equals("udiv")
-                || opcode.equals("srem") || opcode.equals("urem")) && b == 0) {
+        if ((opcode == IrOpcode.SDIV || opcode == IrOpcode.UDIV
+                || opcode == IrOpcode.SREM || opcode == IrOpcode.UREM) && b == 0) {
             return null;
         }
         return switch (opcode) {
-            case "add" -> a + b;
-            case "sub" -> a - b;
-            case "mul" -> a * b;
-            case "mulhu" -> (int) ((Integer.toUnsignedLong(a) * Integer.toUnsignedLong(b)) >>> 32);
-            case "sdiv" -> a == Integer.MIN_VALUE && b == -1 ? Integer.MIN_VALUE : a / b;
-            case "udiv" -> Integer.divideUnsigned(a, b);
-            case "srem" -> a == Integer.MIN_VALUE && b == -1 ? 0 : a % b;
-            case "urem" -> Integer.remainderUnsigned(a, b);
-            case "shl" -> a << b;
-            case "ashr" -> a >> b;
-            case "lshr" -> a >>> b;
-            case "and" -> a & b;
-            case "xor" -> a ^ b;
-            default -> null;
+            case ADD -> a + b;
+            case SUB -> a - b;
+            case MUL -> a * b;
+            case SDIV -> a == Integer.MIN_VALUE && b == -1 ? Integer.MIN_VALUE : a / b;
+            case UDIV -> Integer.divideUnsigned(a, b);
+            case SREM -> a == Integer.MIN_VALUE && b == -1 ? 0 : a % b;
+            case UREM -> Integer.remainderUnsigned(a, b);
+            case SHL -> a << b;
+            case ASHR -> a >> b;
+            case LSHR -> a >>> b;
+            case AND -> a & b;
+            case XOR -> a ^ b;
         };
     }
 
-    private boolean isZero(IrValue value) {
-        return value instanceof IrConstant constant && constant.value() == 0;
-    }
-
-    private boolean isOne(IrValue value) {
-        return value instanceof IrConstant constant && constant.value() == 1;
-    }
-
-    private IrConstant zero(IrType type) {
-        return new IrConstant(type, 0);
-    }
 }

@@ -1,7 +1,6 @@
 package opt.mips;
 
 import backend.mips.model.*;
-import opt.OptConfig;
 import opt.OptPass;
 import opt.mips.support.MipsCfg;
 
@@ -13,19 +12,22 @@ import java.util.Map;
 import java.util.Set;
 
 // 基于共享 CFG 的栈槽活跃分析，删除不再被读取的虚拟寄存器存储。
-public final class MipsDeadStoreEliminationPass implements OptPass<MipsModule> {
+public final class MipsDeadStoreEliminationPass implements OptPass<MipsModule, MipsPassContext> {
     @Override
     public String name() {
         return "MIPS 栈槽活跃分析与死存储删除";
     }
 
     @Override
-    public MipsModule run(MipsModule input, OptConfig config) {
+    public MipsModule run(MipsModule input, MipsPassContext context) {
         List<MipsFunction> functions = new ArrayList<>();
+        boolean changed = false;
         for (MipsFunction function : input.functions()) {
-            functions.add(eliminateFunction(function));
+            MipsFunction next = eliminateFunction(function);
+            changed |= next != function;
+            functions.add(next);
         }
-        return input.withFunctions(functions);
+        return changed ? input.withFunctions(functions) : input;
     }
 
     private MipsFunction eliminateFunction(MipsFunction function) {
@@ -36,6 +38,9 @@ public final class MipsDeadStoreEliminationPass implements OptPass<MipsModule> {
         MipsCfg cfg = new MipsCfg(function);
         Map<Integer, Map<Integer, Set<StackSlot>>> callSlots = findCallSlots(blocks);
         Map<Integer, Set<Integer>> removed = eliminate(blocks, cfg, callSlots);
+        if (removed.values().stream().allMatch(Set::isEmpty)) {
+            return function;
+        }
 
         List<MipsBasicBlock> result = new ArrayList<>();
         for (int block = 0; block < blocks.size(); block++) {
@@ -46,7 +51,8 @@ public final class MipsDeadStoreEliminationPass implements OptPass<MipsModule> {
                     instructions.add(blocks.get(block).instructions().get(i));
                 }
             }
-            result.add(blocks.get(block).withInstructions(instructions));
+            result.add(blockRemoved.isEmpty()
+                    ? blocks.get(block) : blocks.get(block).withInstructions(instructions));
         }
         return function.withBlocks(result);
     }

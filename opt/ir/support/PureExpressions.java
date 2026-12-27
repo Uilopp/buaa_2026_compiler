@@ -30,19 +30,19 @@ public final class PureExpressions {
             if (isCommutative(binary.opcode())) {
                 operands.sort(Comparator.comparing(IrValue::reference));
             }
-            return new Key("binary:" + binary.opcode(), binary.result().type(),
+            return new Key("binary:" + binary.opcode().text(), binary.result().type(),
                     List.copyOf(operands), null);
         }
         if (instruction instanceof IrCompare compare) {
             List<IrValue> operands = new ArrayList<>(List.of(compare.left(), compare.right()));
-            if (compare.predicate().equals("eq") || compare.predicate().equals("ne")) {
+            if (compare.predicate() == ComparePredicate.EQ || compare.predicate() == ComparePredicate.NE) {
                 operands.sort(Comparator.comparing(IrValue::reference));
             }
-            return new Key("compare:" + compare.predicate(), compare.result().type(),
+            return new Key("compare:" + compare.predicate().text(), compare.result().type(),
                     List.copyOf(operands), null);
         }
         if (instruction instanceof IrCast cast) {
-            return new Key("cast:" + cast.opcode(), cast.result().type(),
+            return new Key("cast:" + cast.opcode().text(), cast.result().type(),
                     List.of(cast.value()), cast.targetType());
         }
         if (instruction instanceof IrGep gep) {
@@ -54,8 +54,8 @@ public final class PureExpressions {
         return null;
     }
 
-    private static boolean isCommutative(String opcode) {
-        return opcode.equals("add") || opcode.equals("mul") || opcode.equals("mulhu")
-                || opcode.equals("and") || opcode.equals("xor");
+    private static boolean isCommutative(IrOpcode opcode) {
+        return opcode == IrOpcode.ADD || opcode == IrOpcode.MUL
+                || opcode == IrOpcode.AND || opcode == IrOpcode.XOR;
     }
 }

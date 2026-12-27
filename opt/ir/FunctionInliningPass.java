@@ -1,7 +1,6 @@
 package opt.ir;
 
 import ir.model.*;
-import opt.OptConfig;
 import opt.OptPass;
 import opt.ir.support.ControlFlowAnalysis;
 import opt.ir.support.IrTransforms;
@@ -15,7 +14,7 @@ import java.util.Map;
 import java.util.Set;
 
 // 小规模非递归函数内联 复制函数体并统一重命名寄存器和基本块
-public final class FunctionInliningPass implements OptPass<IrModule> {
+public final class FunctionInliningPass implements OptPass<IrModule, IrPassContext> {
     private static final int MAX_INSTRUCTIONS = 160;
     private static final int MAX_BLOCKS = 16;
     private static final int MAX_ROUNDS = 8;
@@ -30,7 +29,7 @@ public final class FunctionInliningPass implements OptPass<IrModule> {
     }
 
     @Override
-    public IrModule run(IrModule input, OptConfig config) {
+    public IrModule run(IrModule input, IrPassContext context) {
         IrModule result = input;
         int originalSize = input.functions().stream().mapToInt(function ->
                 IrTransforms.instructionsOf(function).size()).sum();
@@ -43,28 +42,37 @@ public final class FunctionInliningPass implements OptPass<IrModule> {
             instructionCounts.clear();
             Set<String> recursive = recursiveFunctions(functions);
             List<IrFunction> newFunctions = new ArrayList<>();
+            boolean roundChanged = false;
             for (IrFunction caller : result.functions()) {
                 Set<String> loopLabels = new HashSet<>();
-                ControlFlowAnalysis cfg = config.analyses().cfg(caller);
+                ControlFlowAnalysis cfg = context.analyses().cfg(caller);
                 for (ControlFlowAnalysis.Loop loop : cfg.naturalLoops()) {
                     for (int block : loop.blocks()) {
                         loopLabels.add(caller.basicBlocks().get(block).label());
                     }
                 }
                 List<IrBasicBlock> blocks = new ArrayList<>();
+                boolean callerChanged = false;
                 for (IrBasicBlock block : caller.basicBlocks()) {
-                    blocks.addAll(inlineBlock(block, functions, recursive,
-                            loopLabels.contains(block.label())));
+                    List<IrBasicBlock> expanded = inlineBlock(block, functions, recursive,
+                            loopLabels.contains(block.label()));
+                    callerChanged |= expanded.size() != 1 || expanded.get(0) != block;
+                    blocks.addAll(expanded);
                 }
-                newFunctions.add(IrTransforms.copyFunction(caller, blocks));
+                if (callerChanged) {
+                    newFunctions.add(IrTransforms.copyFunction(caller, blocks));
+                    roundChanged = true;
+                } else {
+                    newFunctions.add(caller);
+                }
+            }
+            if (!roundChanged) {
+                return result;
             }
             IrModule next = IrTransforms.copyModule(result, newFunctions);
             int nextSize = next.functions().stream().mapToInt(function ->
                     IrTransforms.instructionsOf(function).size()).sum();
             if (nextSize > originalSize * MAX_MODULE_GROWTH) {
-                return result;
-            }
-            if (IrTransforms.sameShape(result, next)) {
                 return result;
             }
             result = next;
@@ -78,12 +86,16 @@ public final class FunctionInliningPass implements OptPass<IrModule> {
         List<IrBasicBlock> result = new ArrayList<>();
         String currentLabel = original.label();
         List<IrInstruction> current = original.instructions();
+        boolean expanded = false;
         while (true) {
             int callIndex = findInlineCall(current, functions, recursive, inLoop);
             if (callIndex < 0) {
-                result.add(IrTransforms.copyBlock(new IrBasicBlock(currentLabel), current));
+                result.add(expanded
+                        ? IrTransforms.copyBlock(new IrBasicBlock(currentLabel), current)
+                        : original);
                 return result;
             }
+            expanded = true;
             IrCall call = (IrCall) current.get(callIndex);
             IrFunction callee = functions.get(call.functionName());
             int id = serial++;

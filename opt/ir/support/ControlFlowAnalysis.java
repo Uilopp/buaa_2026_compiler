@@ -20,7 +20,7 @@ public final class ControlFlowAnalysis {
     public record Loop(int header, Set<Integer> blocks) {
     }
 
-    private final List<IrBasicBlock> blocks;
+    private final int blockCount;
     private final List<List<Integer>> successors = new ArrayList<>();
     private final List<List<Integer>> predecessors = new ArrayList<>();
     private final Set<Integer> reachable = new LinkedHashSet<>();
@@ -28,7 +28,8 @@ public final class ControlFlowAnalysis {
     private final List<Integer> immediateDominators = new ArrayList<>();
 
     public ControlFlowAnalysis(IrFunction function) {
-        blocks = function.basicBlocks();
+        List<IrBasicBlock> blocks = function.basicBlocks();
+        blockCount = blocks.size();
         Map<String, Integer> indices = new HashMap<>();
         for (int i = 0; i < blocks.size(); i++) {
             indices.put(blocks.get(i).label(), i);
@@ -74,7 +75,7 @@ public final class ControlFlowAnalysis {
 
     public List<Loop> naturalLoops() {
         List<Loop> result = new ArrayList<>();
-        for (int block = 0; block < blocks.size(); block++) {
+        for (int block = 0; block < blockCount; block++) {
             if (!reachable.contains(block)) {
                 continue;
             }
@@ -111,7 +112,7 @@ public final class ControlFlowAnalysis {
     }
 
     private void computeReachability() {
-        if (blocks.isEmpty()) {
+        if (blockCount == 0) {
             return;
         }
         Deque<Integer> work = new ArrayDeque<>();
@@ -129,11 +130,11 @@ public final class ControlFlowAnalysis {
 
     private void computeDominators() {
         Set<Integer> all = Set.copyOf(reachable);
-        for (int i = 0; i < blocks.size(); i++) {
+        for (int i = 0; i < blockCount; i++) {
             dominators.add(new LinkedHashSet<>());
             immediateDominators.add(-1);
         }
-        if (blocks.isEmpty()) {
+        if (blockCount == 0) {
             return;
         }
         for (int block : reachable) {

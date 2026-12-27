@@ -1,8 +1,6 @@
 package opt.ir;
 
 import ir.model.*;
-import opt.OptConfig;
-import opt.OptPass;
 import opt.ir.support.ControlFlowAnalysis;
 import opt.ir.support.IrTransforms;
 
@@ -15,7 +13,12 @@ import java.util.Map;
 import java.util.Set;
 
 // 将地址未捕获的标量 alloca 提升为 SSA 值 并在汇合点插入 phi
-public final class Mem2RegPass implements OptPass<IrModule> {
+public final class Mem2RegPass implements IrPass {
+
+    @Override
+    public boolean preservesControlFlow(IrModule before, IrModule after, IrPassContext context) {
+        return true;
+    }
     private int serial;
 
     @Override
@@ -24,21 +27,24 @@ public final class Mem2RegPass implements OptPass<IrModule> {
     }
 
     @Override
-    public IrModule run(IrModule input, OptConfig config) {
+    public IrModule run(IrModule input, IrPassContext context) {
         serial = 0;
         List<IrFunction> functions = new ArrayList<>();
+        boolean changed = false;
         for (IrFunction function : input.functions()) {
-            functions.add(promote(function, config));
+            IrFunction next = promote(function, context);
+            changed |= next != function;
+            functions.add(next);
         }
-        return IrTransforms.copyModule(input, functions);
+        return changed ? IrTransforms.copyModule(input, functions) : input;
     }
 
-    private IrFunction promote(IrFunction function, OptConfig config) {
+    private IrFunction promote(IrFunction function, IrPassContext context) {
         Set<IrRegister> promotable = promotableAllocas(function);
         if (promotable.isEmpty()) {
             return function;
         }
-        ControlFlowAnalysis cfg = config.analyses().cfg(function);
+        ControlFlowAnalysis cfg = context.analyses().cfg(function);
         Map<Integer, Map<IrRegister, IrValue>> outStates = new HashMap<>();
         Map<Integer, Map<IrRegister, IrRegister>> phis = new HashMap<>();
         while (true) {
@@ -69,7 +75,7 @@ public final class Mem2RegPass implements OptPass<IrModule> {
                         for (int predecessor : cfg.predecessors().get(block)) {
                             if (cfg.reachable().contains(predecessor)) {
                                 IrValue value = outStates.getOrDefault(predecessor, Map.of())
-                                        .getOrDefault(address, zero(address.type().elementType()));
+                                        .getOrDefault(address, IrConstant.zero(address.type().elementType()));
                                 operands.add(new IrPhiOperand(function.basicBlocks().get(predecessor).label(), value));
                             }
                         }
@@ -108,7 +114,7 @@ public final class Mem2RegPass implements OptPass<IrModule> {
         Map<IrRegister, IrValue> result = new HashMap<>();
         for (IrRegister address : promotable) {
             if (block == 0) {
-                result.put(address, zero(address.type().elementType()));
+                result.put(address, IrConstant.zero(address.type().elementType()));
                 continue;
             }
             IrRegister phi = phis.getOrDefault(block, Map.of()).get(address);
@@ -134,7 +140,7 @@ public final class Mem2RegPass implements OptPass<IrModule> {
                 phis.computeIfAbsent(block, key -> new HashMap<>()).put(address, created);
                 result.put(address, created);
             } else {
-                result.put(address, zero(address.type().elementType()));
+                result.put(address, IrConstant.zero(address.type().elementType()));
             }
         }
         return result;
@@ -212,7 +218,4 @@ public final class Mem2RegPass implements OptPass<IrModule> {
         return candidates;
     }
 
-    private IrConstant zero(IrType type) {
-        return new IrConstant(type, 0);
-    }
 }

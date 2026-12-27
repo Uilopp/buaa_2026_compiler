@@ -16,26 +16,31 @@ import java.util.List;
 import java.util.Set;
 
 // 自然循环不变代码外提 每次处理一个循环并重建 CFG
-public final class LoopInvariantCodeMotionPass implements OptPass<IrModule> {
+public final class LoopInvariantCodeMotionPass implements OptPass<IrModule, IrPassContext> {
     @Override
     public String name() {
         return "IR 循环不变代码外提";
     }
 
     @Override
-    public IrModule run(IrModule input, OptConfig config) {
+    public IrModule run(IrModule input, IrPassContext context) {
+        OptConfig config = context.config();
         FunctionModRefAnalysis modRef = config.enabled(OptFlag.IR_PURE_CALL_OPTIMIZATION)
-                ? config.analyses().modRef(input) : null;
+                ? context.analyses().modRef(input) : null;
         List<IrFunction> functions = new ArrayList<>();
+        boolean moduleChanged = false;
         for (IrFunction function : input.functions()) {
-            functions.add(optimizeFunction(function, modRef));
+            IrFunction next = optimizeFunction(function, modRef);
+            moduleChanged |= next != function;
+            functions.add(next);
         }
-        return IrTransforms.copyModule(input, functions);
+        return moduleChanged ? IrTransforms.copyModule(input, functions) : input;
     }
 
     private IrFunction optimizeFunction(IrFunction function, FunctionModRefAnalysis modRef) {
         List<IrBasicBlock> blocks = new ArrayList<>(function.basicBlocks());
         int serial = 0;
+        boolean functionChanged = false;
         while (true) {
             IrFunction current = IrTransforms.copyFunction(function, blocks);
             ControlFlowAnalysis cfg = new ControlFlowAnalysis(current);
@@ -45,6 +50,7 @@ public final class LoopInvariantCodeMotionPass implements OptPass<IrModule> {
                 String preheaderLabel = "licm" + serial++ + "_preheader";
                 changed = hoistLoop(blocks, cfg, loop, preheaderLabel, modRef, alias);
                 if (changed) {
+                    functionChanged = true;
                     break;
                 }
             }
@@ -52,7 +58,7 @@ public final class LoopInvariantCodeMotionPass implements OptPass<IrModule> {
                 break;
             }
         }
-        return IrTransforms.copyFunction(function, blocks);
+        return functionChanged ? IrTransforms.copyFunction(function, blocks) : function;
     }
 
     private boolean hoistLoop(List<IrBasicBlock> blocks, ControlFlowAnalysis cfg,
@@ -75,7 +81,7 @@ public final class LoopInvariantCodeMotionPass implements OptPass<IrModule> {
         Set<IrRegister> definedInLoop = new HashSet<>();
         for (int block : loop.blocks()) {
             for (IrInstruction instruction : blocks.get(block).instructions()) {
-                IrRegister result = IrTransforms.resultOf(instruction);
+                IrRegister result = instruction.definition().orElse(null);
                 if (result != null) {
                     definedInLoop.add(result);
                 }
@@ -94,7 +100,7 @@ public final class LoopInvariantCodeMotionPass implements OptPass<IrModule> {
                     }
                     if (isInvariant(instruction, definedInLoop, invariant)) {
                         hoisted.add(instruction);
-                        invariant.add(IrTransforms.resultOf(instruction));
+                        invariant.add(instruction.definition().orElse(null));
                         changed = true;
                     }
                 }
@@ -160,7 +166,7 @@ public final class LoopInvariantCodeMotionPass implements OptPass<IrModule> {
                 continue;
             }
             for (IrInstruction candidate : remaining) {
-                if (candidate != instruction && register.equals(IrTransforms.resultOf(candidate))) {
+                if (candidate != instruction && register.equals(candidate.definition().orElse(null))) {
                     return true;
                 }
             }
@@ -209,7 +215,11 @@ public final class LoopInvariantCodeMotionPass implements OptPass<IrModule> {
         }
         if (instruction instanceof IrBinary binary) {
             return switch (binary.opcode()) {
-                case "add", "sub", "mul", "mulhu", "and", "xor" -> true;
+                case ADD, SUB, MUL, AND, XOR -> true;
+                // 常量非零除数保证外提不会把原本未执行的除零带到零次循环中。
+                // -1 单独排除，避免在循环未执行时引入 INT_MIN / -1 的边界求值。
+                case SDIV, UDIV, SREM, UREM -> binary.right() instanceof IrConstant constant
+                        && constant.value() != 0 && constant.value() != -1;
                 default -> false;
             };
         }

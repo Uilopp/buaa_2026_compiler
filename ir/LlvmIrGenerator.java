@@ -1,6 +1,7 @@
 package ir;
 
 import ir.model.*;
+import frontend.lexer.Literals;
 import frontend.lexer.Token;
 import frontend.parser.Node;
 import frontend.parser.NonTerminalNode;
@@ -116,29 +117,19 @@ public final class LlvmIrGenerator {
     }
 
     private void registerRuntimeFunctions() {
-        addRuntime("get_int", IrType.I32, List.of());
-        addRuntime("get_char", IrType.I8, List.of());
-        addRuntime("get_string", IrType.VOID, List.of(
-                new ParameterInfo("buffer", IrType.pointerTo(IrType.I8), true),
-                new ParameterInfo("max_len", IrType.I32, false)));
-        addRuntime("put_int", IrType.VOID,
-                List.of(new ParameterInfo("value", IrType.I32, false)));
-        addRuntime("put_char", IrType.VOID,
-                List.of(new ParameterInfo("value", IrType.I8, false)));
-        FunctionInfo putString = new FunctionInfo("put_string", IrType.VOID,
-                List.of(new ParameterInfo("value", IrType.pointerTo(IrType.I8), true)), true);
-        runtimeFunctions.put("put_string", putString);
-        runtimeFunctions.put("put_str", putString);
+        for (RuntimeLibrary.Signature signature : RuntimeLibrary.signatures()) {
+            List<ParameterInfo> parameters = signature.parameterTypes().stream()
+                    .map(type -> new ParameterInfo("", type, false))
+                    .toList();
+            runtimeFunctions.put(signature.name(),
+                    new FunctionInfo(signature.name(), signature.returnType(), parameters, true));
+        }
         for (Symbol.Function symbol : semantic.callTargets().values()) {
             FunctionInfo runtime = runtimeFunctions.get(symbol.name());
             if (runtime != null) {
                 functionInfos.put(symbol, runtime);
             }
         }
-    }
-
-    private void addRuntime(String name, IrType returnType, List<ParameterInfo> parameters) {
-        runtimeFunctions.put(name, new FunctionInfo(name, returnType, parameters, true));
     }
 
     private void registerSourceFunctions(NonTerminalNode root) {
@@ -203,7 +194,7 @@ public final class LlvmIrGenerator {
                 if (currentFunction.returnType() == IrType.VOID) {
                     emit(new IrReturn(null));
                 } else {
-                    emit(new IrReturn(zero(currentFunction.returnType())));
+                    emit(new IrReturn(IrConstant.zero(currentFunction.returnType())));
                 }
             }
         }
@@ -290,7 +281,7 @@ public final class LlvmIrGenerator {
         if (!binding.array) {
             IrConstant scalarString = null;
             if (initializer.token(STRCON) != null) {
-                List<Integer> bytes = stringBytes(initializer.token(STRCON).lexeme());
+                List<Integer> bytes = Literals.decodeString(initializer.token(STRCON).lexeme());
                 scalarString = new IrConstant(binding.elementType,
                         bytes.isEmpty() ? 0 : bytes.get(0));
             }
@@ -306,7 +297,7 @@ public final class LlvmIrGenerator {
         }
 
         if (initializer.token(STRCON) != null) {
-            List<Integer> bytes = stringBytes(initializer.token(STRCON).lexeme());
+            List<Integer> bytes = Literals.decodeString(initializer.token(STRCON).lexeme());
             for (int i = 0; i < binding.arrayLength; i++) {
                 int value = i < bytes.size() ? bytes.get(i) : 0;
                 storeArrayElement(binding, new IrConstant(IrType.I32, i),
@@ -322,7 +313,7 @@ public final class LlvmIrGenerator {
                 value = isConst ? constantValue(expressions.get(i), binding.elementType)
                         : generateExpression(expressions.get(i));
             } else {
-                value = zero(binding.elementType);
+                value = IrConstant.zero(binding.elementType);
             }
             storeArrayElement(binding, new IrConstant(IrType.I32, i), value);
         }
@@ -465,7 +456,7 @@ public final class LlvmIrGenerator {
             int caseIndex = numberedCases.get(position);
             NonTerminalNode number = cases.get(caseIndex).children(NUMBER).get(0);
             Constant key = constantEvaluator.evaluate(number);
-            IrValue comparison = emitCompare("eq", switchValue,
+            IrValue comparison = emitCompare(ComparePredicate.EQ, switchValue,
                     new IrConstant(switchValue.type(), key.value()));
             String falseTarget = position + 1 < numberedCases.size()
                     ? newBlock().label() : defaultTarget;
@@ -507,7 +498,7 @@ public final class LlvmIrGenerator {
                 String function = switch (specifier) {
                     case 'd' -> "put_int";
                     case 'c' -> "put_char";
-                    case 's' -> "put_string";
+                    case 's' -> "put_str";
                     default -> throw new IllegalArgumentException("未知 printf 格式 %" + specifier);
                 };
                 emitCall(runtimeFunctions.get(function), List.of(arguments.get(argumentIndex++)));
@@ -530,13 +521,13 @@ public final class LlvmIrGenerator {
         for (int i = 0; i < literal.length(); i++) {
             bytes.add(new IrConstant(IrType.I8, literal.charAt(i)));
         }
-        bytes.add(zero(IrType.I8));
+        bytes.add(IrConstant.zero(IrType.I8));
         IrGlobalVariable string = new IrGlobalVariable(freshGlobalName("__str_" + stringCounter++),
                 IrType.arrayOf(IrType.I8, bytes.size()), bytes, true);
         module.addGlobal(string);
         IrValue address = emitGep(string.valueType(), string,
-                List.of(zero(IrType.I32), zero(IrType.I32)), IrType.I8);
-        emitCall(runtimeFunctions.get("put_string"), List.of(address));
+                List.of(IrConstant.zero(IrType.I32), IrConstant.zero(IrType.I32)), IrType.I8);
+        emitCall(runtimeFunctions.get("put_str"), List.of(address));
         literal.setLength(0);
     }
 
@@ -564,17 +555,17 @@ public final class LlvmIrGenerator {
         Token operator = ((TerminalNode) children.get(1)).token();
         IrValue right = generateExpression((NonTerminalNode) children.get(2));
         return switch (operator.type()) {
-            case PLUS -> emitBinary("add", left, right);
-            case MINU -> emitBinary("sub", left, right);
-            case MULT -> emitBinary("mul", left, right);
-            case DIV -> emitBinary(left.type() == IrType.I8 ? "udiv" : "sdiv", left, right);
-            case MOD -> emitBinary(left.type() == IrType.I8 ? "urem" : "srem", left, right);
-            case LSS -> emitIntegerCompare(left.type() == IrType.I8 ? "ult" : "slt", left, right);
-            case GRE -> emitIntegerCompare(left.type() == IrType.I8 ? "ugt" : "sgt", left, right);
-            case LEQ -> emitIntegerCompare(left.type() == IrType.I8 ? "ule" : "sle", left, right);
-            case GEQ -> emitIntegerCompare(left.type() == IrType.I8 ? "uge" : "sge", left, right);
-            case EQL -> emitIntegerCompare("eq", left, right);
-            case NEQ -> emitIntegerCompare("ne", left, right);
+            case PLUS -> emitBinary(IrOpcode.ADD, left, right);
+            case MINU -> emitBinary(IrOpcode.SUB, left, right);
+            case MULT -> emitBinary(IrOpcode.MUL, left, right);
+            case DIV -> emitBinary(left.type() == IrType.I8 ? IrOpcode.UDIV : IrOpcode.SDIV, left, right);
+            case MOD -> emitBinary(left.type() == IrType.I8 ? IrOpcode.UREM : IrOpcode.SREM, left, right);
+            case LSS -> emitIntegerCompare(left.type() == IrType.I8 ? ComparePredicate.ULT : ComparePredicate.SLT, left, right);
+            case GRE -> emitIntegerCompare(left.type() == IrType.I8 ? ComparePredicate.UGT : ComparePredicate.SGT, left, right);
+            case LEQ -> emitIntegerCompare(left.type() == IrType.I8 ? ComparePredicate.ULE : ComparePredicate.SLE, left, right);
+            case GEQ -> emitIntegerCompare(left.type() == IrType.I8 ? ComparePredicate.UGE : ComparePredicate.SGE, left, right);
+            case EQL -> emitIntegerCompare(ComparePredicate.EQ, left, right);
+            case NEQ -> emitIntegerCompare(ComparePredicate.NE, left, right);
             default -> throw new IllegalArgumentException("未知运算符 " + operator.lexeme());
         };
     }
@@ -591,17 +582,17 @@ public final class LlvmIrGenerator {
             if (operand.type().equals(targetType)) {
                 return operand;
             }
-            String opcode = targetType == IrType.I8 ? "trunc" : "zext";
+            CastOpcode opcode = targetType == IrType.I8 ? CastOpcode.TRUNC : CastOpcode.ZEXT;
             return emitCast(opcode, operand, targetType);
         } // cast
         if (children.get(0) instanceof NonTerminalNode first && first.type() == UNARY_OP) {
             IrValue operand = generateExpression((NonTerminalNode) children.get(1));
             return switch (first.firstToken().type()) {
                 case PLUS -> operand;
-                case MINU -> emitBinary("sub", zero(operand.type()), operand);
+                case MINU -> emitBinary(IrOpcode.SUB, IrConstant.zero(operand.type()), operand);
                 case NOT -> {
-                    IrValue comparison = emitCompare("eq", operand, zero(operand.type()));
-                    yield emitCast("zext", comparison, IrType.I32);
+                    IrValue comparison = emitCompare(ComparePredicate.EQ, operand, IrConstant.zero(operand.type()));
+                    yield emitCast(CastOpcode.ZEXT, comparison, IrType.I32);
                 }
                 default -> throw unsupported(expression);
             };
@@ -649,7 +640,7 @@ public final class LlvmIrGenerator {
             return emitGep(binding.elementType, base, List.of(index), binding.elementType);
         }
         return emitGep(binding.address.type().elementType(), binding.address,
-                List.of(zero(IrType.I32), index), binding.elementType);
+                List.of(IrConstant.zero(IrType.I32), index), binding.elementType);
     }
 
     private IrValue decayArray(VariableBinding binding) {
@@ -657,12 +648,12 @@ public final class LlvmIrGenerator {
             return emitLoad(IrType.pointerTo(binding.elementType), binding.address);
         }
         return emitGep(binding.address.type().elementType(), binding.address,
-                List.of(zero(IrType.I32), zero(IrType.I32)), binding.elementType);
+                List.of(IrConstant.zero(IrType.I32), IrConstant.zero(IrType.I32)), binding.elementType);
     }
 
     private void storeArrayElement(VariableBinding binding, IrValue index, IrValue value) {
         IrValue address = emitGep(binding.address.type().elementType(), binding.address,
-                List.of(zero(IrType.I32), index), binding.elementType);
+                List.of(IrConstant.zero(IrType.I32), index), binding.elementType);
         emit(new IrStore(value, address));
     }
 
@@ -700,7 +691,7 @@ public final class LlvmIrGenerator {
         }
         IrValue value = generateExpression(condition);
         IrValue test = value.type() == IrType.I1 ? value
-                : emitCompare("ne", value, zero(value.type()));
+                : emitCompare(ComparePredicate.NE, value, IrConstant.zero(value.type()));
         emit(new IrBranch(test, trueBlock.label(), falseBlock.label()));
     }
 
@@ -714,7 +705,7 @@ public final class LlvmIrGenerator {
         emit(new IrStore(new IrConstant(IrType.I32, 1), address));
         emit(new IrJump(mergeBlock.label()));
         currentBlock = falseBlock;
-        emit(new IrStore(zero(IrType.I32), address));
+        emit(new IrStore(IrConstant.zero(IrType.I32), address));
         emit(new IrJump(mergeBlock.label()));
         currentBlock = mergeBlock;
         return emitLoad(IrType.I32, address);
@@ -733,24 +724,24 @@ public final class LlvmIrGenerator {
         return result;
     }
 
-    private IrValue emitBinary(String opcode, IrValue left, IrValue right) {
+    private IrValue emitBinary(IrOpcode opcode, IrValue left, IrValue right) {
         IrRegister result = newTemporary(left.type());
         emit(new IrBinary(result, opcode, left, right));
         return result;
     }
 
-    private IrValue emitCompare(String predicate, IrValue left, IrValue right) {
+    private IrValue emitCompare(ComparePredicate predicate, IrValue left, IrValue right) {
         IrRegister result = newTemporary(IrType.I1);
         emit(new IrCompare(result, predicate, left, right));
         return result;
     }
 
-    private IrValue emitIntegerCompare(String predicate, IrValue left, IrValue right) {
+    private IrValue emitIntegerCompare(ComparePredicate predicate, IrValue left, IrValue right) {
         IrValue comparison = emitCompare(predicate, left, right);
-        return emitCast("zext", comparison, IrType.I32);
+        return emitCast(CastOpcode.ZEXT, comparison, IrType.I32);
     }
 
-    private IrValue emitCast(String opcode, IrValue value, IrType targetType) {
+    private IrValue emitCast(CastOpcode opcode, IrValue value, IrType targetType) {
         IrRegister result = newTemporary(targetType);
         emit(new IrCast(result, opcode, value, targetType));
         return result;
@@ -799,10 +790,6 @@ public final class LlvmIrGenerator {
         currentBlock.addInstruction(instruction);
     }
 
-    private IrConstant zero(IrType type) {
-        return new IrConstant(type, 0);
-    }
-
     private IrType typeFromToken(Token token) {
         return switch (token.type()) {
             case CHARTK -> IrType.I8;
@@ -833,21 +820,6 @@ public final class LlvmIrGenerator {
                     + lValue.token(IDENFR).lexeme());
         }
         return binding;
-    }
-
-    private List<Integer> stringBytes(String lexeme) {
-        String value = lexeme.substring(1, lexeme.length() - 1);
-        List<Integer> bytes = new ArrayList<>();
-        for (int i = 0; i < value.length(); i++) {
-            if (value.charAt(i) == '\\' && i + 1 < value.length()
-                    && value.charAt(i + 1) == 'n') {
-                bytes.add((int) '\n');
-                i++;
-            } else {
-                bytes.add((int) value.charAt(i));
-            }
-        }
-        return bytes;
     }
 
     private String freshGlobalName(String base) {

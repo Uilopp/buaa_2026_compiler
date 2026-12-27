@@ -4,7 +4,7 @@ import java.util.Locale;
 
 public enum MipsOpcode {
     MOVE, JR, SW, SB, LW, LBU, ADDIU, XORI, ANDI, SLTIU, SLL, SRL, SRA,
-    ADDU, SUBU, XOR, AND, SLT, SLTU, MULT, MULTU, DIV, DIVU, BNE, BEQ,
+    ADDU, SUBU, XOR, AND, SLT, SLTU, MULT, DIV, DIVU, BNE, BEQ,
     JAL, SYSCALL, LI, LA, MFLO, MFHI, J;
 
     private final String text = name().toLowerCase(Locale.ROOT);

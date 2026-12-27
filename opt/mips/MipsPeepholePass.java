@@ -1,34 +1,36 @@
 package opt.mips;
 
 import backend.mips.model.*;
-import opt.OptConfig;
 import opt.OptPass;
 
 import java.util.ArrayList;
 import java.util.List;
 
 // 局部窥孔优化，每条规则只检查相邻指令或直接后继标签。
-public final class MipsPeepholePass implements OptPass<MipsModule> {
+public final class MipsPeepholePass implements OptPass<MipsModule, MipsPassContext> {
     @Override
     public String name() {
         return "MIPS 窥孔优化";
     }
 
     @Override
-    public MipsModule run(MipsModule input, OptConfig config) {
+    public MipsModule run(MipsModule input, MipsPassContext context) {
         List<MipsInstruction> prelude = new ArrayList<>(input.prelude());
         String firstFunction = input.functions().isEmpty() ? null : input.functions().get(0).name();
-        simplify(prelude, firstFunction);
+        boolean changed = simplify(prelude, firstFunction);
         List<MipsFunction> functions = new ArrayList<>();
         for (MipsFunction function : input.functions()) {
-            functions.add(optimizeFunction(function));
+            MipsFunction next = optimizeFunction(function);
+            changed |= next != function;
+            functions.add(next);
         }
-        return new MipsModule(input.data(), prelude, functions);
+        return changed ? new MipsModule(input.data(), prelude, functions) : input;
     }
 
     private MipsFunction optimizeFunction(MipsFunction function) {
         List<MipsBasicBlock> blocks = function.blocks();
         boolean changed = true;
+        boolean changedAny = false;
         int rounds = 0;
         while (changed && rounds++ < 10) {
             changed = false;
@@ -37,12 +39,19 @@ public final class MipsPeepholePass implements OptPass<MipsModule> {
                 MipsBasicBlock block = blocks.get(i);
                 String nextLabel = i + 1 < blocks.size() ? blocks.get(i + 1).label() : null;
                 List<MipsInstruction> instructions = new ArrayList<>(block.instructions());
-                changed |= simplify(instructions, nextLabel);
-                updated.add(block.withInstructions(instructions));
+                if (simplify(instructions, nextLabel)) {
+                    updated.add(block.withInstructions(instructions));
+                    changed = true;
+                } else {
+                    updated.add(block);
+                }
             }
-            blocks = updated;
+            if (changed) {
+                blocks = updated;
+                changedAny = true;
+            }
         }
-        return function.withBlocks(blocks);
+        return changedAny ? function.withBlocks(blocks) : function;
     }
 
     private boolean simplify(List<MipsInstruction> instructions, String nextLabel) {

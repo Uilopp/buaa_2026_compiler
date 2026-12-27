@@ -1,5 +1,6 @@
 package frontend.semantic;
 
+import frontend.lexer.Literals;
 import frontend.lexer.Token;
 import frontend.parser.Node;
 import frontend.parser.NonTerminalNode;
@@ -51,7 +52,7 @@ public final class ConstantEvaluator {
             return values;
         }
         if (initializer.token(STRCON) != null) {
-            List<Integer> bytes = stringBytes(initializer.token(STRCON).lexeme());
+            List<Integer> bytes = Literals.decodeString(initializer.token(STRCON).lexeme());
             if (!array) {
                 values.set(0, new Constant(elementType, bytes.isEmpty() ? 0 : bytes.get(0)));
             } else {
@@ -154,7 +155,7 @@ public final class ConstantEvaluator {
         if (token.type() == INTCON) {
             return new Constant(ValueType.INT, Integer.parseInt(token.lexeme()));
         }
-        return new Constant(ValueType.CHAR, decodeChar(token.lexeme()));
+        return new Constant(ValueType.CHAR, Literals.decodeChar(token.lexeme()));
     }
 
     private int divide(int left, int right) {
@@ -174,36 +175,6 @@ public final class ConstantEvaluator {
 
     private NonTerminalNode singleChild(NonTerminalNode node) {
         return (NonTerminalNode) node.children().get(0);
-    }
-
-    private List<Integer> stringBytes(String lexeme) {
-        String value = lexeme.substring(1, lexeme.length() - 1);
-        List<Integer> bytes = new ArrayList<>();
-        for (int i = 0; i < value.length(); i++) {
-            if (value.charAt(i) == '\\' && i + 1 < value.length() && value.charAt(i + 1) == 'n') {
-                bytes.add((int) '\n');
-                i++;
-            } else {
-                bytes.add((int) value.charAt(i));
-            }
-        }
-        return bytes;
-    }
-
-    private char decodeChar(String lexeme) {
-        String inner = lexeme.substring(1, lexeme.length() - 1);
-        if (inner.length() == 1) {
-            return inner.charAt(0);
-        }
-        return switch (inner.charAt(1)) {
-            case 'n' -> '\n';
-            case 't' -> '\t';
-            case 'r' -> '\r';
-            case '0' -> '\0';
-            case '\\' -> '\\';
-            case '\'' -> '\'';
-            default -> inner.charAt(1);
-        };
     }
 
     private UnsupportedOperationException unsupported(NonTerminalNode node) {

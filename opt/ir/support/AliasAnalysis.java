@@ -56,7 +56,7 @@ public final class AliasAnalysis {
         if (definition instanceof IrAlloca) {
             return new PointerBase(pointer, 0, true);
         }
-        if (definition instanceof IrCast cast && cast.opcode().equals("bitcast")) {
+        if (definition instanceof IrCast cast && cast.opcode() == CastOpcode.BITCAST) {
             return baseOf(cast.value(), visited);
         }
         if (definition instanceof IrGep gep) {

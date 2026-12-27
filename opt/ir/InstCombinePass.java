@@ -1,8 +1,6 @@
 package opt.ir;
 
 import ir.model.*;
-import opt.OptConfig;
-import opt.OptPass;
 import opt.ir.support.DefUseAnalysis;
 import opt.ir.support.IrTransforms;
 
@@ -10,28 +8,48 @@ import java.util.ArrayList;
 import java.util.List;
 
 // 组合局部恒等式、布尔转换和代数化简，为 GVN 与分支选择提供规范 IR
-public final class InstCombinePass implements OptPass<IrModule> {
+public final class InstCombinePass implements IrPass {
+
+    @Override
+    public boolean preservesControlFlow(IrModule before, IrModule after, IrPassContext context) {
+        return true;
+    }
     @Override
     public String name() {
         return "IR 指令组合与代数化简";
     }
 
     @Override
-    public IrModule run(IrModule input, OptConfig config) {
+    public IrModule run(IrModule input, IrPassContext context) {
         List<IrFunction> functions = new ArrayList<>();
+        boolean moduleChanged = false;
         for (IrFunction function : input.functions()) {
-            DefUseAnalysis defUse = config.analyses().defUse(function);
+            DefUseAnalysis defUse = context.analyses().defUse(function);
             List<IrBasicBlock> blocks = new ArrayList<>();
+            boolean functionChanged = false;
             for (IrBasicBlock block : function.basicBlocks()) {
                 List<IrInstruction> instructions = new ArrayList<>();
+                boolean blockChanged = false;
                 for (IrInstruction instruction : block.instructions()) {
-                    instructions.add(simplify(instruction, defUse));
+                    IrInstruction simplified = simplify(instruction, defUse);
+                    blockChanged |= simplified != instruction;
+                    instructions.add(simplified);
                 }
-                blocks.add(IrTransforms.copyBlock(block, instructions));
+                if (blockChanged) {
+                    blocks.add(IrTransforms.copyBlock(block, instructions));
+                    functionChanged = true;
+                } else {
+                    blocks.add(block);
+                }
             }
-            functions.add(IrTransforms.copyFunction(function, blocks));
+            if (functionChanged) {
+                functions.add(IrTransforms.copyFunction(function, blocks));
+                moduleChanged = true;
+            } else {
+                functions.add(function);
+            }
         }
-        return IrTransforms.copyModule(input, functions);
+        return moduleChanged ? IrTransforms.copyModule(input, functions) : input;
     }
 
     private IrInstruction simplify(IrInstruction instruction, DefUseAnalysis defUse) {
@@ -67,17 +85,17 @@ public final class InstCombinePass implements OptPass<IrModule> {
     }
 
     private IrInstruction simplifyBinary(IrBinary binary, DefUseAnalysis defUse) {
-        String op = binary.opcode();
+        IrOpcode op = binary.opcode();
         IrValue left = binary.left();
         IrValue right = binary.right();
         IrBinary leftBinary = definingBinary(left, defUse);
         IrBinary rightBinary = definingBinary(right, defUse);
-        if ((op.equals("shl") || op.equals("lshr") || op.equals("ashr")) && isConstant(right, 0)) {
+        if ((op == IrOpcode.SHL || op == IrOpcode.LSHR || op == IrOpcode.ASHR) && isConstant(right, 0)) {
             return new IrMove(binary.result(), left);
         }
-        if (op.equals("and")) {
+        if (op == IrOpcode.AND) {
             if (isConstant(left, 0) || isConstant(right, 0)) {
-                return new IrMove(binary.result(), zero(binary.result().type()));
+                return new IrMove(binary.result(), IrConstant.zero(binary.result().type()));
             }
             if (isConstant(right, -1)) {
                 return new IrMove(binary.result(), left);
@@ -89,11 +107,11 @@ public final class InstCombinePass implements OptPass<IrModule> {
                 return new IrMove(binary.result(), left);
             }
         }
-        if (op.equals("sub") && isConstant(left, 0) && rightBinary != null
-                && rightBinary.opcode().equals("sub") && isConstant(rightBinary.left(), 0)) {
+        if (op == IrOpcode.SUB && isConstant(left, 0) && rightBinary != null
+                && rightBinary.opcode() == IrOpcode.SUB && isConstant(rightBinary.left(), 0)) {
             return new IrMove(binary.result(), rightBinary.right());
         }
-        if (op.equals("sub") && leftBinary != null && leftBinary.opcode().equals("add")) {
+        if (op == IrOpcode.SUB && leftBinary != null && leftBinary.opcode() == IrOpcode.ADD) {
             if (leftBinary.left().equals(right)) {
                 return new IrMove(binary.result(), leftBinary.right());
             }
@@ -101,21 +119,21 @@ public final class InstCombinePass implements OptPass<IrModule> {
                 return new IrMove(binary.result(), leftBinary.left());
             }
         }
-        if (op.equals("add") && rightBinary != null && rightBinary.opcode().equals("sub")
+        if (op == IrOpcode.ADD && rightBinary != null && rightBinary.opcode() == IrOpcode.SUB
                 && rightBinary.right().equals(left)) {
             return new IrMove(binary.result(), rightBinary.left());
         }
         if (right instanceof IrConstant outer && leftBinary != null
                 && leftBinary.right() instanceof IrConstant previous
-                && (op.equals("add") || op.equals("sub"))
-                && (leftBinary.opcode().equals("add") || leftBinary.opcode().equals("sub"))) {
-            int delta = leftBinary.opcode().equals("add") ? previous.value() : -previous.value();
-            int adjustment = op.equals("add") ? outer.value() : -outer.value();
+                && (op == IrOpcode.ADD || op == IrOpcode.SUB)
+                && (leftBinary.opcode() == IrOpcode.ADD || leftBinary.opcode() == IrOpcode.SUB)) {
+            int delta = leftBinary.opcode() == IrOpcode.ADD ? previous.value() : -previous.value();
+            int adjustment = op == IrOpcode.ADD ? outer.value() : -outer.value();
             int combined = delta + adjustment;
             if (combined == 0) {
                 return new IrMove(binary.result(), leftBinary.left());
             }
-            return new IrBinary(binary.result(), "add", leftBinary.left(),
+            return new IrBinary(binary.result(), IrOpcode.ADD, leftBinary.left(),
                     new IrConstant(binary.result().type(), combined));
         }
         return null;
@@ -124,13 +142,12 @@ public final class InstCombinePass implements OptPass<IrModule> {
     private IrInstruction simplifyCompare(IrCompare compare, DefUseAnalysis defUse) {
         if (compare.left().equals(compare.right())) {
             boolean value = switch (compare.predicate()) {
-                case "eq", "sle", "sge", "ule", "uge" -> true;
-                case "ne", "slt", "sgt", "ult", "ugt" -> false;
-                default -> throw new IllegalArgumentException("未知比较 " + compare.predicate());
+                case EQ, SLE, SGE, ULE, UGE -> true;
+                case NE, SLT, SGT, ULT, UGT -> false;
             };
             return new IrMove(compare.result(), new IrConstant(IrType.I1, value ? 1 : 0));
         }
-        if (!compare.predicate().equals("eq") && !compare.predicate().equals("ne")) {
+        if (compare.predicate() != ComparePredicate.EQ && compare.predicate() != ComparePredicate.NE) {
             return null;
         }
         IrInstruction direct = booleanCastCompare(compare, compare.left(), compare.right(), defUse);
@@ -144,18 +161,18 @@ public final class InstCombinePass implements OptPass<IrModule> {
                                               IrValue constantCandidate, DefUseAnalysis defUse) {
         IrCast cast = castCandidate instanceof IrRegister register
                 && defUse.definitionOf(register) instanceof IrCast definition ? definition : null;
-        if (cast == null || !cast.opcode().equals("zext")
+        if (cast == null || cast.opcode() != CastOpcode.ZEXT
                 || cast.value().type() != IrType.I1 || cast.targetType() != IrType.I32
                 || !(constantCandidate instanceof IrConstant constant)
                 || (constant.value() != 0 && constant.value() != 1)) {
             return null;
         }
-        boolean equal = compare.predicate().equals("eq");
+        boolean equal = compare.predicate() == ComparePredicate.EQ;
         boolean sameAsCast = equal == (constant.value() == 1);
         if (sameAsCast) {
             return new IrMove(compare.result(), cast.value());
         }
-        return new IrCompare(compare.result(), "eq", cast.value(), zero(IrType.I1));
+        return new IrCompare(compare.result(), ComparePredicate.EQ, cast.value(), IrConstant.zero(IrType.I1));
     }
 
     private IrBinary definingBinary(IrValue value, DefUseAnalysis defUse) {
@@ -167,7 +184,4 @@ public final class InstCombinePass implements OptPass<IrModule> {
         return value instanceof IrConstant constant && constant.value() == expected;
     }
 
-    private IrConstant zero(IrType type) {
-        return new IrConstant(type, 0);
-    }
 }

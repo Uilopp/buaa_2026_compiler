@@ -68,9 +68,9 @@ public record MipsInstruction(MipsOpcode opcode, List<MipsOperand> operands, Fra
         return (MemRef) operands.get(index);
     }
 
-    public MemRef fpAddress() {
+    public MemRef frameAddress() {
         if (operands.size() != 2 || !(operands.get(1) instanceof MemRef memory)
-                || !memory.base().equals(Reg.FP)) {
+                || !memory.base().equals(Reg.FP) && !memory.base().equals(Reg.SP)) {
             return null;
         }
         return memory;
@@ -80,7 +80,7 @@ public record MipsInstruction(MipsOpcode opcode, List<MipsOperand> operands, Fra
         if (opcode != MipsOpcode.LW && opcode != MipsOpcode.SW) {
             return null;
         }
-        MemRef address = fpAddress();
+        MemRef address = frameAddress();
         return address == null ? null : new StackSlot(address.offset());
     }
 
@@ -91,31 +91,35 @@ public record MipsInstruction(MipsOpcode opcode, List<MipsOperand> operands, Fra
             case LW, LBU -> List.of(1);
             case ADDIU, XORI, ANDI, SLTIU, SLL, SRL, SRA -> List.of(1);
             case ADDU, SUBU, XOR, AND, SLT, SLTU -> List.of(1, 2);
-            case MULT, MULTU, DIV, DIVU, BNE, BEQ -> List.of(0, 1);
+            case MULT, DIV, DIVU, BNE, BEQ -> List.of(0, 1);
             default -> List.of();
         };
     }
 
     public List<Reg> readRegisters() {
-        return switch (opcode) {
-            case MOVE -> List.of(reg(1));
-            case JR -> List.of(reg(0));
-            case SW, SB -> List.of(reg(0), mem(1).base());
-            case LW, LBU -> List.of(mem(1).base());
-            case ADDIU, XORI, ANDI, SLTIU, SLL, SRL, SRA -> List.of(reg(1));
-            case ADDU, SUBU, XOR, AND, SLT, SLTU -> List.of(reg(1), reg(2));
-            case MULT, MULTU, DIV, DIVU, BNE, BEQ -> List.of(reg(0), reg(1));
-            case JAL -> List.of(Reg.A0, Reg.A1, Reg.A2, Reg.A3);
-            case SYSCALL -> List.of(Reg.V0, Reg.A0, Reg.A1);
-            default -> List.of();
-        };
+        List<Reg> result = new ArrayList<>();
+        for (int index : readOperandIndices()) {
+            result.add(registerOperand(index));
+        }
+        switch (opcode) {
+            case JAL -> result.addAll(List.of(Reg.A0, Reg.A1, Reg.A2, Reg.A3));
+            case SYSCALL -> result.addAll(List.of(Reg.V0, Reg.A0, Reg.A1));
+            default -> {
+            }
+        }
+        return result;
+    }
+
+    private Reg registerOperand(int index) {
+        MipsOperand operand = operands.get(index);
+        return operand instanceof Reg reg ? reg : ((MemRef) operand).base();
     }
 
     public List<Reg> writeRegisters() {
         return switch (opcode) {
             case MOVE, LI, LA, ADDIU, ADDU, SUBU, XOR, XORI, ANDI, AND,
                     SLT, SLTU, SLTIU, SLL, SRL, SRA, MFLO, MFHI, LW, LBU -> List.of(reg(0));
-            case MULT, MULTU, DIV, DIVU -> List.of(Reg.HI, Reg.LO);
+            case MULT, DIV, DIVU -> List.of(Reg.HI, Reg.LO);
             case JAL -> List.of(Reg.RA);
             case SYSCALL -> List.of(Reg.V0);
             default -> List.of();

@@ -1,10 +1,12 @@
 package backend.mips.model;
 
+import backend.mips.mir.RegisterRef;
 import java.util.Objects;
 
-public record Reg(String name) implements MipsOperand {
+public record Reg(String name) implements MipsOperand, RegisterRef {
     public static final Reg ZERO = new Reg("$zero");
     public static final Reg V0 = new Reg("$v0");
+    public static final Reg V1 = new Reg("$v1");
     public static final Reg A0 = new Reg("$a0");
     public static final Reg A1 = new Reg("$a1");
     public static final Reg A2 = new Reg("$a2");
@@ -19,6 +21,9 @@ public record Reg(String name) implements MipsOperand {
     public static final Reg T7 = new Reg("$t7");
     public static final Reg T8 = new Reg("$t8");
     public static final Reg T9 = new Reg("$t9");
+    // 操作系统保留寄存器，不参与分配；最终代码可在不跨调用的区域作临时寄存器。
+    public static final Reg K0 = new Reg("$k0");
+    public static final Reg K1 = new Reg("$k1");
     public static final Reg S0 = new Reg("$s0");
     public static final Reg S1 = new Reg("$s1");
     public static final Reg S2 = new Reg("$s2");

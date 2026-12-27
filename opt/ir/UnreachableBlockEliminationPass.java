@@ -1,7 +1,6 @@
 package opt.ir;
 
 import ir.model.*;
-import opt.OptConfig;
 import opt.OptPass;
 import opt.ir.support.IrTransforms;
 
@@ -15,15 +14,16 @@ import java.util.Map;
 import java.util.Set;
 
 // 从入口基本块做可达性分析 删除不可达代码
-public final class UnreachableBlockEliminationPass implements OptPass<IrModule> {
+public final class UnreachableBlockEliminationPass implements OptPass<IrModule, IrPassContext> {
     @Override
     public String name() {
         return "IR 不可达块删除";
     }
 
     @Override
-    public IrModule run(IrModule input, OptConfig config) {
+    public IrModule run(IrModule input, IrPassContext context) {
         List<IrFunction> functions = new ArrayList<>();
+        boolean moduleChanged = false;
         for (IrFunction function : input.functions()) {
             Map<String, IrBasicBlock> blocks = new HashMap<>();
             for (IrBasicBlock block : function.basicBlocks()) {
@@ -54,12 +54,17 @@ public final class UnreachableBlockEliminationPass implements OptPass<IrModule> 
             List<IrBasicBlock> kept = new ArrayList<>();
             for (IrBasicBlock block : function.basicBlocks()) {
                 if (reachable.contains(block.label())) {
-                    kept.add(IrTransforms.copyBlock(block, block.instructions()));
+                    kept.add(block);
                 }
             }
-            functions.add(IrTransforms.repairPhiPredecessors(
-                    IrTransforms.copyFunction(function, kept)));
+            if (kept.size() == function.basicBlocks().size()) {
+                functions.add(function);
+            } else {
+                functions.add(IrTransforms.repairPhiPredecessors(
+                        IrTransforms.copyFunction(function, kept)));
+                moduleChanged = true;
+            }
         }
-        return IrTransforms.copyModule(input, functions);
+        return moduleChanged ? IrTransforms.copyModule(input, functions) : input;
     }
 }

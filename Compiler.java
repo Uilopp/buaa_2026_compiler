@@ -1,4 +1,5 @@
 import backend.mips.MipsGenerator;
+import backend.mips.mir.MirModule;
 import frontend.error.CompileError;
 import frontend.lexer.Lexer;
 import frontend.parser.Node;
@@ -10,6 +11,7 @@ import ir.LlvmIrGenerator;
 import ir.LlvmPrinter;
 import opt.OptConfig;
 import opt.OptPipeline;
+import opt.mips.MipsRegisterAllocator;
 import backend.mips.model.MipsModule;
 
 import java.io.IOException;
@@ -47,27 +49,29 @@ public class Compiler {
         }
 
         OptConfig optimization = new OptConfig(VERIFY);
-        IrModule beforeModule = new LlvmIrGenerator().generate(cst, semanticResult);
         LlvmPrinter printer = new LlvmPrinter();
         MipsGenerator mipsGenerator = new MipsGenerator();
         boolean dump = PRINT_BEFORE_AND_AFTER;
-        boolean needBefore = dump || !OptConfig.ENABLE_OPTIMIZATION;
-        String llvmBefore = needBefore ? printer.print(beforeModule) : null;
-        MipsModule beforeMips = needBefore ? mipsGenerator.generate(beforeModule) : null;
-        String mipsBefore = needBefore ? beforeMips.render() : null;
+        boolean optimize = OptConfig.ENABLE_OPTIMIZATION;
+        boolean needBefore = dump || !optimize;
 
-        IrModule afterModule = OptPipeline.optimizeIr(beforeModule, optimization);
-        String llvmAfter = printer.print(afterModule);
-        MipsModule afterMips = OptPipeline.optimizeMips(
-                mipsGenerator.generate(afterModule), optimization);
-        String mipsAfter = afterMips.render();
-        write("llvm_ir.txt", OptConfig.ENABLE_OPTIMIZATION ? llvmAfter : llvmBefore);
-        write("mips.txt", OptConfig.ENABLE_OPTIMIZATION ? mipsAfter : mipsBefore);
+        IrModule ir = new LlvmIrGenerator().generate(cst, semanticResult);
+        String llvmBefore = needBefore ? printer.print(ir) : null;
+        MirModule mipsBeforeMir = needBefore ? mipsGenerator.generate(ir) : null;
+        MipsModule mipsBefore = needBefore
+                ? new MipsRegisterAllocator().allocate(mipsBeforeMir, optimization) : null;
+
+        IrModule optimizedIr = OptPipeline.optimizeIr(ir, optimization);
+        String llvmAfter = printer.print(optimizedIr);
+        MipsModule mipsAfter = OptPipeline.optimizeMips(mipsGenerator.generate(optimizedIr), optimization);
+
+        write("llvm_ir.txt", optimize ? llvmAfter : llvmBefore);
+        write("mips.txt", (optimize ? mipsAfter : mipsBefore).render());
         if (dump) {
             write("llvm_ir_before.txt", llvmBefore);
             write("llvm_ir_after.txt", llvmAfter);
-            write("mips_before.txt", mipsBefore);
-            write("mips_after.txt", mipsAfter);
+            write("mips_before.txt", mipsBefore.render());
+            write("mips_after.txt", mipsAfter.render());
         }
     }
 

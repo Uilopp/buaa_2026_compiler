@@ -1,6 +1,20 @@
 package backend.mips;
 
-import backend.mips.model.*;
+import backend.mips.mir.MirBasicBlock;
+import backend.mips.mir.MirFrameInfo;
+import backend.mips.mir.MirFunction;
+import backend.mips.mir.MirImmediate;
+import backend.mips.mir.MirInstruction;
+import backend.mips.mir.MirLabel;
+import backend.mips.mir.MirMemRef;
+import backend.mips.mir.MirModule;
+import backend.mips.mir.MirOperand;
+import backend.mips.mir.RegisterRef;
+import backend.mips.mir.VirtualReg;
+import backend.mips.model.MipsData;
+import backend.mips.model.MipsOpcode;
+import backend.mips.model.Reg;
+import backend.mips.model.StackSlot;
 import ir.model.*;
 
 import java.util.ArrayList;
@@ -11,33 +25,35 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-// 朴素的 LLVM IR 到 MIPS 后端：虚拟寄存器全部栈化，直接生成类型化机器模块。
+// LLVM IR 到 MIPS 虚拟机器 IR 的指令选择。这里只选择指令和分配虚拟值，不决定最终物理寄存器。
 public final class MipsGenerator {
-    private static final class Frame {
-        private final Map<IrRegister, Integer> registerOffsets = new HashMap<>();
+    private static final Reg[] ARGUMENT_REGISTERS = {Reg.A0, Reg.A1, Reg.A2, Reg.A3};
+
+    private static final class FramePlan {
         private final Map<IrAlloca, Integer> allocaOffsets = new HashMap<>();
         private int frameSize;
-        private int savedFpOffset;
-        private int savedRaOffset;
+        private int savedFpOffset = -1;
+        private int savedRaOffset = -1;
     }
 
     private IrFunction function;
-    private Frame frame;
-    private List<MipsInstruction> instructions;
+    private FramePlan frame;
+    private List<MirInstruction> instructions;
+    private Map<IrRegister, VirtualReg> virtualRegisters;
+    private int nextVirtual;
     private final Map<IrRegister, IrCompare> fusedBranchComparisons = new HashMap<>();
 
-    public MipsModule generate(IrModule module) {
+    public MirModule generate(IrModule module) {
         List<MipsData> data = new ArrayList<>();
         for (IrGlobalVariable global : module.globals()) {
             lowerGlobal(global, data);
         }
-        List<MipsInstruction> prelude = new ArrayList<>();
-        prelude.add(MipsInstruction.of(MipsOpcode.J, new LabelRef("main")));
-        List<MipsFunction> functions = new ArrayList<>();
+        List<MirInstruction> prelude = List.of(MirInstruction.of(MipsOpcode.J, new MirLabel("main")));
+        List<MirFunction> functions = new ArrayList<>();
         for (IrFunction irFunction : module.functions()) {
             functions.add(lowerFunction(irFunction));
         }
-        return new MipsModule(data, prelude, functions);
+        return new MirModule(data, prelude, functions);
     }
 
     private void lowerGlobal(IrGlobalVariable global, List<MipsData> data) {
@@ -57,63 +73,39 @@ public final class MipsGenerator {
         data.add(word ? MipsData.words(values) : MipsData.bytes(values));
     }
 
-    private MipsFunction lowerFunction(IrFunction irFunction) {
+    private MirFunction lowerFunction(IrFunction irFunction) {
         function = lowerPhis(irFunction);
+        virtualRegisters = new LinkedHashMap<>();
+        nextVirtual = 0;
         selectFusedBranchComparisons();
         frame = buildFrame(function);
-
-        instructions = new ArrayList<>();
-        if (frame.frameSize > 0) {
-            appendAddImmediate("$sp", "$sp", -frame.frameSize);
-        }
-        if (frame.savedRaOffset >= 0) {
-            appendStore("$ra", frame.savedRaOffset, "$sp");
-        }
-        if (frame.savedFpOffset >= 0) {
-            appendStore("$fp", frame.savedFpOffset, "$sp");
-        }
-        emit(MipsOpcode.MOVE, MipsInstruction.FrameRole.PROLOGUE, Reg.FP, Reg.SP);
-
-        List<IrRegister> parameters = function.parameters();
-        Reg[] argumentRegisters = {Reg.A0, Reg.A1, Reg.A2, Reg.A3};
-        for (int i = 0; i < parameters.size(); i++) {
-            int target = frame.registerOffsets.get(parameters.get(i));
-            if (i < 4) {
-                appendStore(argumentRegisters[i].name(), target, "$fp");
-            } else {
-                int source = frame.frameSize + (i - 4) * 4;
-                appendLoad("$t0", source, "$fp");
-                appendStore("$t0", target, "$fp");
-            }
+        List<VirtualReg> parameters = new ArrayList<>();
+        for (IrRegister parameter : function.parameters()) {
+            parameters.add(virtual(parameter));
         }
 
-        List<MipsBasicBlock> blocks = new ArrayList<>();
-        blocks.add(new MipsBasicBlock(function.name(), instructions));
+        List<MirBasicBlock> blocks = new ArrayList<>();
         for (IrBasicBlock block : layoutBlocks(function)) {
             instructions = new ArrayList<>();
             for (IrInstruction instruction : block.instructions()) {
                 lowerInstruction(instruction);
             }
-            blocks.add(new MipsBasicBlock(blockLabel(block.label()), instructions));
+            blocks.add(new MirBasicBlock(blockLabel(block.label()), instructions));
         }
-        MipsFunction result = new MipsFunction(function.name(), blocks, frameInfo(frame));
+        Map<String, StackSlot> allocas = new HashMap<>();
+        frame.allocaOffsets.forEach((alloca, offset) ->
+                allocas.put(alloca.result().name(), new StackSlot(offset)));
+        MirFrameInfo frameInfo = new MirFrameInfo(frame.frameSize,
+                frame.savedFpOffset, frame.savedRaOffset, allocas);
+        MirFunction result = new MirFunction(function.name(), parameters, blocks, frameInfo);
         fusedBranchComparisons.clear();
         function = null;
         frame = null;
         instructions = null;
+        virtualRegisters = null;
         return result;
     }
 
-    private FrameInfo frameInfo(Frame frame) {
-        Map<String, StackSlot> registers = new HashMap<>();
-        frame.registerOffsets.forEach((register, offset) ->
-                registers.put(register.name(), new StackSlot(offset)));
-        Map<String, StackSlot> allocas = new HashMap<>();
-        frame.allocaOffsets.forEach((alloca, offset) ->
-                allocas.put(alloca.result().name(), new StackSlot(offset)));
-        return new FrameInfo(frame.frameSize, frame.savedFpOffset, frame.savedRaOffset,
-                registers, allocas);
-    }
 
     private void selectFusedBranchComparisons() {
         fusedBranchComparisons.clear();
@@ -245,19 +237,17 @@ public final class MipsGenerator {
 
     private void lowerInstruction(IrInstruction instruction) {
         if (instruction instanceof IrAlloca alloca) {
-            int offset = frame.allocaOffsets.get(alloca);
-            appendAddImmediate("$t0", "$fp", offset);
-            storeRegister(alloca.result(), "$t0");
+            VirtualReg destination = virtual(alloca.result());
+            addAddress(destination, Reg.FP, frame.allocaOffsets.get(alloca));
         } else if (instruction instanceof IrLoad load) {
-            loadOperand(load.pointer(), Reg.T0);
+            RegisterRef pointer = value(load.pointer());
             emit(isWord(load.result().type()) ? MipsOpcode.LW : MipsOpcode.LBU,
-                    Reg.T1, new MemRef(Reg.T0, 0));
-            storeRegister(load.result(), Reg.T1);
+                    virtual(load.result()), new MirMemRef(pointer, 0));
         } else if (instruction instanceof IrStore store) {
-            loadOperand(store.value(), Reg.T0);
-            loadOperand(store.pointer(), Reg.T1);
+            RegisterRef pointer = value(store.pointer());
+            RegisterRef value = value(store.value());
             emit(isWord(store.value().type()) ? MipsOpcode.SW : MipsOpcode.SB,
-                    Reg.T0, new MemRef(Reg.T1, 0));
+                    value, new MirMemRef(pointer, 0));
         } else if (instruction instanceof IrBinary binary) {
             lowerBinary(binary);
         } else if (instruction instanceof IrCompare compare) {
@@ -271,19 +261,18 @@ public final class MipsGenerator {
         } else if (instruction instanceof IrCall call) {
             lowerCall(call);
         } else if (instruction instanceof IrMove move) {
-            loadOperand(move.value(), Reg.T0);
-            storeRegister(move.result(), Reg.T0);
+            copyToVirtual(virtual(move.result()), move.value());
         } else if (instruction instanceof IrBranch branch) {
             IrCompare compare = fusedBranchComparisons.get(branch.condition());
             if (compare != null) {
                 lowerCompareBranch(compare, branch.trueLabel(), branch.falseLabel());
             } else {
-                loadOperand(branch.condition(), Reg.T0);
-                emit(MipsOpcode.BNE, Reg.T0, Reg.ZERO, blockRef(branch.trueLabel()));
-                emit(MipsOpcode.J, blockRef(branch.falseLabel()));
+                RegisterRef condition = value(branch.condition());
+                emit(MipsOpcode.BNE, condition, Reg.ZERO, new MirLabel(blockLabel(branch.trueLabel())));
+                emit(MipsOpcode.J, new MirLabel(blockLabel(branch.falseLabel())));
             }
         } else if (instruction instanceof IrJump jump) {
-            emit(MipsOpcode.J, blockRef(jump.targetLabel()));
+            emit(MipsOpcode.J, new MirLabel(blockLabel(jump.targetLabel())));
         } else if (instruction instanceof IrReturn ret) {
             lowerReturn(ret);
         } else {
@@ -295,133 +284,130 @@ public final class MipsGenerator {
     private void lowerCompareBranch(IrCompare compare, String trueLabel, String falseLabel) {
         IrValue left = compare.left();
         IrValue right = compare.right();
-        String predicate = compare.predicate();
-        if ((predicate.equals("eq") || predicate.equals("ne"))
+        ComparePredicate predicate = compare.predicate();
+        if ((predicate == ComparePredicate.EQ || predicate == ComparePredicate.NE)
                 && left instanceof IrConstant constant && constant.value() == 0) {
             left = right;
             right = constant;
         }
-        loadOperand(left, Reg.T0);
-        if (predicate.equals("eq") || predicate.equals("ne")) {
-            Reg rightRegister = Reg.T1;
-            if (right instanceof IrConstant constant && constant.value() == 0) {
-                rightRegister = Reg.ZERO;
-            } else {
-                loadOperand(right, Reg.T1);
-            }
-            emit(predicate.equals("eq") ? MipsOpcode.BEQ : MipsOpcode.BNE,
-                    Reg.T0, rightRegister, blockRef(trueLabel));
+        RegisterRef leftRegister = value(left);
+        if (predicate == ComparePredicate.EQ || predicate == ComparePredicate.NE) {
+            RegisterRef rightRegister = right instanceof IrConstant constant && constant.value() == 0
+                    ? Reg.ZERO : value(right);
+            emit(predicate == ComparePredicate.EQ ? MipsOpcode.BEQ : MipsOpcode.BNE,
+                    leftRegister, rightRegister, new MirLabel(blockLabel(trueLabel)));
         } else {
-            loadOperand(right, Reg.T1);
+            RegisterRef rightRegister = value(right);
+            VirtualReg condition = newVirtual();
             boolean unsigned = left.type() == IrType.I8;
+            MipsOpcode compareOpcode = unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT;
             switch (predicate) {
-                case "slt", "ult" -> {
-                    emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT, Reg.T2, Reg.T0, Reg.T1);
-                    emit(MipsOpcode.BNE, Reg.T2, Reg.ZERO, blockRef(trueLabel));
+                case SLT, ULT -> emit(compareOpcode, condition, leftRegister, rightRegister);
+                case SGT, UGT -> emit(compareOpcode, condition, rightRegister, leftRegister);
+                case SLE, ULE -> {
+                    emit(compareOpcode, condition, rightRegister, leftRegister);
+                    emit(MipsOpcode.BEQ, condition, Reg.ZERO, new MirLabel(blockLabel(trueLabel)));
                 }
-                case "sgt", "ugt" -> {
-                    emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT, Reg.T2, Reg.T1, Reg.T0);
-                    emit(MipsOpcode.BNE, Reg.T2, Reg.ZERO, blockRef(trueLabel));
-                }
-                case "sle", "ule" -> {
-                    emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT, Reg.T2, Reg.T1, Reg.T0);
-                    emit(MipsOpcode.BEQ, Reg.T2, Reg.ZERO, blockRef(trueLabel));
-                }
-                case "sge", "uge" -> {
-                    emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT, Reg.T2, Reg.T0, Reg.T1);
-                    emit(MipsOpcode.BEQ, Reg.T2, Reg.ZERO, blockRef(trueLabel));
+                case SGE, UGE -> {
+                    emit(compareOpcode, condition, leftRegister, rightRegister);
+                    emit(MipsOpcode.BEQ, condition, Reg.ZERO, new MirLabel(blockLabel(trueLabel)));
                 }
                 default -> throw new UnsupportedOperationException("未知比较 " + predicate);
             }
+            if (predicate == ComparePredicate.SLT || predicate == ComparePredicate.ULT
+                    || predicate == ComparePredicate.SGT || predicate == ComparePredicate.UGT) {
+                emit(MipsOpcode.BNE, condition, Reg.ZERO, new MirLabel(blockLabel(trueLabel)));
+            }
         }
-        emit(MipsOpcode.J, blockRef(falseLabel));
+        emit(MipsOpcode.J, new MirLabel(blockLabel(falseLabel)));
     }
 
     private void lowerBinary(IrBinary binary) {
         IrValue left = binary.left();
         IrValue right = binary.right();
         if (left instanceof IrConstant && !(right instanceof IrConstant)
-                && (binary.opcode().equals("add") || binary.opcode().equals("mul")
-                || binary.opcode().equals("and"))) {
+                && (binary.opcode() == IrOpcode.ADD || binary.opcode() == IrOpcode.MUL
+                || binary.opcode() == IrOpcode.AND)) {
             left = right;
             right = binary.left();
         }
-        loadOperand(left, Reg.T0);
-        if (right instanceof IrConstant constant) {
+        VirtualReg destination = virtual(binary.result());
+        RegisterRef leftRegister = value(left);
+        boolean immediate = right instanceof IrConstant;
+        if (immediate) {
+            IrConstant constant = (IrConstant) right;
             long negated = -(long) constant.value();
             switch (binary.opcode()) {
-                case "add" -> {
+                case ADD -> {
                     if (fitsImmediate(constant.value())) {
-                        emit(MipsOpcode.ADDIU, Reg.T2, Reg.T0, new Imm(constant.value()));
-                    } else {
-                        loadOperand(right, Reg.T1);
-                        lowerRegularBinary(binary.opcode());
+                        emit(MipsOpcode.ADDIU, destination, leftRegister, immediate(constant.value()));
+                        finishIntegerResult(binary.result(), destination);
+                        return;
                     }
                 }
-                case "sub" -> {
+                case SUB -> {
                     if (negated >= Short.MIN_VALUE && negated <= Short.MAX_VALUE) {
-                        emit(MipsOpcode.ADDIU, Reg.T2, Reg.T0, new Imm((int) negated));
-                    } else {
-                        loadOperand(right, Reg.T1);
-                        lowerRegularBinary(binary.opcode());
+                        emit(MipsOpcode.ADDIU, destination, leftRegister, immediate((int) negated));
+                        finishIntegerResult(binary.result(), destination);
+                        return;
                     }
                 }
-                case "shl" -> emit(MipsOpcode.SLL, Reg.T2, Reg.T0, new Imm(constant.value()));
-                case "lshr" -> emit(MipsOpcode.SRL, Reg.T2, Reg.T0, new Imm(constant.value()));
-                case "ashr" -> emit(MipsOpcode.SRA, Reg.T2, Reg.T0, new Imm(constant.value()));
-                case "and" -> {
+                case SHL -> {
+                    emit(MipsOpcode.SLL, destination, leftRegister, immediate(constant.value()));
+                    finishIntegerResult(binary.result(), destination);
+                    return;
+                }
+                case LSHR -> {
+                    emit(MipsOpcode.SRL, destination, leftRegister, immediate(constant.value()));
+                    finishIntegerResult(binary.result(), destination);
+                    return;
+                }
+                case ASHR -> {
+                    emit(MipsOpcode.SRA, destination, leftRegister, immediate(constant.value()));
+                    finishIntegerResult(binary.result(), destination);
+                    return;
+                }
+                case AND -> {
                     if (constant.value() >= 0 && constant.value() <= 0xffff) {
-                        emit(MipsOpcode.ANDI, Reg.T2, Reg.T0, new Imm(constant.value()));
-                    } else {
-                        loadOperand(right, Reg.T1);
-                        lowerRegularBinary(binary.opcode());
+                        emit(MipsOpcode.ANDI, destination, leftRegister, immediate(constant.value()));
+                        finishIntegerResult(binary.result(), destination);
+                        return;
                     }
                 }
                 default -> {
-                    loadOperand(right, Reg.T1);
-                    lowerRegularBinary(binary.opcode());
                 }
             }
-        } else {
-            loadOperand(right, Reg.T1);
-            lowerRegularBinary(binary.opcode());
         }
-        if (binary.result().type() == IrType.I8) {
-            emit(MipsOpcode.ANDI, Reg.T2, Reg.T2, new Imm(0xff));
-        }
-        storeRegister(binary.result(), Reg.T2);
+        RegisterRef rightRegister = value(right);
+        lowerRegularBinary(binary.opcode(), destination, leftRegister, rightRegister);
+        finishIntegerResult(binary.result(), destination);
     }
 
-    private void lowerRegularBinary(String opcode) {
+    private void finishIntegerResult(IrRegister result, VirtualReg destination) {
+        if (result.type() == IrType.I8) {
+            emit(MipsOpcode.ANDI, destination, destination, immediate(0xff));
+        }
+    }
+
+    private void lowerRegularBinary(IrOpcode opcode, VirtualReg destination,
+                                    RegisterRef left, RegisterRef right) {
         switch (opcode) {
-            case "add" -> emit(MipsOpcode.ADDU, Reg.T2, Reg.T0, Reg.T1);
-            case "sub" -> emit(MipsOpcode.SUBU, Reg.T2, Reg.T0, Reg.T1);
-            case "mul" -> {
-                emit(MipsOpcode.MULT, Reg.T0, Reg.T1);
-                emit(MipsOpcode.MFLO, Reg.T2);
+            case ADD -> emit(MipsOpcode.ADDU, destination, left, right);
+            case SUB -> emit(MipsOpcode.SUBU, destination, left, right);
+            case MUL -> {
+                emit(MipsOpcode.MULT, left, right);
+                emit(MipsOpcode.MFLO, destination);
             }
-            case "mulhu" -> {
-                emit(MipsOpcode.MULTU, Reg.T0, Reg.T1);
-                emit(MipsOpcode.MFHI, Reg.T2);
+            case SDIV, SREM -> {
+                emit(MipsOpcode.DIV, left, right);
+                emit(opcode == IrOpcode.SDIV ? MipsOpcode.MFLO : MipsOpcode.MFHI, destination);
             }
-            case "sdiv" -> {
-                emit(MipsOpcode.DIV, Reg.T0, Reg.T1);
-                emit(MipsOpcode.MFLO, Reg.T2);
+            case UDIV, UREM -> {
+                emit(MipsOpcode.DIVU, left, right);
+                emit(opcode == IrOpcode.UDIV ? MipsOpcode.MFLO : MipsOpcode.MFHI, destination);
             }
-            case "srem" -> {
-                emit(MipsOpcode.DIV, Reg.T0, Reg.T1);
-                emit(MipsOpcode.MFHI, Reg.T2);
-            }
-            case "udiv" -> {
-                emit(MipsOpcode.DIVU, Reg.T0, Reg.T1);
-                emit(MipsOpcode.MFLO, Reg.T2);
-            }
-            case "urem" -> {
-                emit(MipsOpcode.DIVU, Reg.T0, Reg.T1);
-                emit(MipsOpcode.MFHI, Reg.T2);
-            }
-            case "and" -> emit(MipsOpcode.AND, Reg.T2, Reg.T0, Reg.T1);
-            case "xor" -> emit(MipsOpcode.XOR, Reg.T2, Reg.T0, Reg.T1);
+            case AND -> emit(MipsOpcode.AND, destination, left, right);
+            case XOR -> emit(MipsOpcode.XOR, destination, left, right);
             default -> throw new UnsupportedOperationException("未知二元运算 " + opcode);
         }
     }
@@ -429,65 +415,61 @@ public final class MipsGenerator {
     private void lowerCompare(IrCompare compare) {
         IrValue left = compare.left();
         IrValue right = compare.right();
-        String predicate = compare.predicate();
-        if ((predicate.equals("eq") || predicate.equals("ne"))
+        ComparePredicate predicate = compare.predicate();
+        if ((predicate == ComparePredicate.EQ || predicate == ComparePredicate.NE)
                 && left instanceof IrConstant constant && constant.value() == 0) {
             left = right;
             right = constant;
         }
-        loadOperand(left, Reg.T0);
-        boolean zeroCompare = (predicate.equals("eq") || predicate.equals("ne"))
+        RegisterRef leftRegister = value(left);
+        boolean zeroCompare = (predicate == ComparePredicate.EQ || predicate == ComparePredicate.NE)
                 && right instanceof IrConstant constant && constant.value() == 0;
-        if (!zeroCompare) {
-            loadOperand(right, Reg.T1);
-        }
+        RegisterRef rightRegister = zeroCompare ? Reg.ZERO : value(right);
+        VirtualReg destination = virtual(compare.result());
         boolean unsigned = left.type() == IrType.I8;
+        MipsOpcode signedCompare = unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT;
         switch (predicate) {
-            case "eq" -> {
+            case EQ -> {
                 if (zeroCompare) {
-                    emit(MipsOpcode.SLTIU, Reg.T2, Reg.T0, new Imm(1));
+                    emit(MipsOpcode.SLTIU, destination, leftRegister, immediate(1));
                 } else {
-                    emit(MipsOpcode.XOR, Reg.T2, Reg.T0, Reg.T1);
-                    emit(MipsOpcode.SLTIU, Reg.T2, Reg.T2, new Imm(1));
+                    emit(MipsOpcode.XOR, destination, leftRegister, rightRegister);
+                    emit(MipsOpcode.SLTIU, destination, destination, immediate(1));
                 }
             }
-            case "ne" -> {
+            case NE -> {
                 if (zeroCompare) {
-                    emit(MipsOpcode.SLTU, Reg.T2, Reg.ZERO, Reg.T0);
+                    emit(MipsOpcode.SLTU, destination, Reg.ZERO, leftRegister);
                 } else {
-                    emit(MipsOpcode.XOR, Reg.T2, Reg.T0, Reg.T1);
-                    emit(MipsOpcode.SLTU, Reg.T2, Reg.ZERO, Reg.T2);
+                    emit(MipsOpcode.XOR, destination, leftRegister, rightRegister);
+                    emit(MipsOpcode.SLTU, destination, Reg.ZERO, destination);
                 }
             }
-            case "slt", "ult" -> emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT,
-                    Reg.T2, Reg.T0, Reg.T1);
-            case "sgt", "ugt" -> emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT,
-                    Reg.T2, Reg.T1, Reg.T0);
-            case "sle", "ule" -> {
-                emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT, Reg.T2, Reg.T1, Reg.T0);
-                emit(MipsOpcode.XORI, Reg.T2, Reg.T2, new Imm(1));
+            case SLT, ULT -> emit(signedCompare, destination, leftRegister, rightRegister);
+            case SGT, UGT -> emit(signedCompare, destination, rightRegister, leftRegister);
+            case SLE, ULE -> {
+                emit(signedCompare, destination, rightRegister, leftRegister);
+                emit(MipsOpcode.XORI, destination, destination, immediate(1));
             }
-            case "sge", "uge" -> {
-                emit(unsigned ? MipsOpcode.SLTU : MipsOpcode.SLT, Reg.T2, Reg.T0, Reg.T1);
-                emit(MipsOpcode.XORI, Reg.T2, Reg.T2, new Imm(1));
+            case SGE, UGE -> {
+                emit(signedCompare, destination, leftRegister, rightRegister);
+                emit(MipsOpcode.XORI, destination, destination, immediate(1));
             }
-            default -> throw new UnsupportedOperationException("未知比较 " + predicate);
         }
-        storeRegister(compare.result(), Reg.T2);
     }
 
     private void lowerCast(IrCast cast) {
-        loadOperand(cast.value(), Reg.T0);
+        VirtualReg destination = virtual(cast.result());
+        RegisterRef source = value(cast.value());
         if (cast.targetType() == IrType.I8) {
-            emit(MipsOpcode.ANDI, Reg.T2, Reg.T0, new Imm(0xff));
-        } else if (cast.targetType() == IrType.I1 && cast.opcode().equals("trunc")) {
-            emit(MipsOpcode.ANDI, Reg.T2, Reg.T0, new Imm(1));
+            emit(MipsOpcode.ANDI, destination, source, immediate(0xff));
+        } else if (cast.targetType() == IrType.I1 && cast.opcode() == CastOpcode.TRUNC) {
+            emit(MipsOpcode.ANDI, destination, source, immediate(1));
         } else if (cast.value().type() == IrType.I8) {
-            emit(MipsOpcode.ANDI, Reg.T2, Reg.T0, new Imm(0xff));
+            emit(MipsOpcode.ANDI, destination, source, immediate(0xff));
         } else {
-            emit(MipsOpcode.MOVE, Reg.T2, Reg.T0);
+            emit(MipsOpcode.MOVE, destination, source);
         }
-        storeRegister(cast.result(), Reg.T2);
     }
 
     private void lowerGep(IrGep gep) {
@@ -500,56 +482,59 @@ public final class MipsGenerator {
                 throw new UnsupportedOperationException("数组 GEP 的第一个下标必须为 0");
             }
         }
-        loadOperand(gep.pointer(), Reg.T0);
+        VirtualReg destination = virtual(gep.result());
+        RegisterRef base = value(gep.pointer());
         IrValue index = gep.indices().get(indexPosition);
         int elementSize = sizeOf(elementType);
         if (index instanceof IrConstant constant) {
-            appendAddImmediate("$t2", "$t0", constant.value() * elementSize);
-        } else {
-            loadOperand(index, Reg.T1);
-            if (elementSize == 4) {
-                emit(MipsOpcode.SLL, Reg.T1, Reg.T1, new Imm(2));
-            } else if (elementSize != 1) {
-                emit(MipsOpcode.LI, Reg.T2, new Imm(elementSize));
-                emit(MipsOpcode.MULT, Reg.T1, Reg.T2);
-                emit(MipsOpcode.MFLO, Reg.T1);
-            }
-            emit(MipsOpcode.ADDU, Reg.T2, Reg.T0, Reg.T1);
+            addAddress(destination, base, constant.value() * elementSize);
+            return;
         }
-        storeRegister(gep.result(), Reg.T2);
+        RegisterRef indexRegister = value(index);
+        RegisterRef scaled = indexRegister;
+        if (elementSize == 4) {
+            VirtualReg shifted = newVirtual();
+            emit(MipsOpcode.SLL, shifted, indexRegister, immediate(2));
+            scaled = shifted;
+        } else if (elementSize != 1) {
+            VirtualReg factor = newVirtual();
+            VirtualReg product = newVirtual();
+            emit(MipsOpcode.LI, factor, immediate(elementSize));
+            emit(MipsOpcode.MULT, indexRegister, factor);
+            emit(MipsOpcode.MFLO, product);
+            scaled = product;
+        }
+        emit(MipsOpcode.ADDU, destination, base, scaled);
     }
 
     private void lowerCall(IrCall call) {
-        Reg[] argumentRegisters = {Reg.A0, Reg.A1, Reg.A2, Reg.A3};
         List<IrValue> arguments = call.arguments();
         for (int i = 0; i < arguments.size(); i++) {
-            if (i < 4) {
-                loadOperand(arguments.get(i), argumentRegisters[i]);
+            if (i < ARGUMENT_REGISTERS.length) {
+                copyToPhysical(arguments.get(i), ARGUMENT_REGISTERS[i]);
             } else {
-                loadOperand(arguments.get(i), Reg.T0);
-                appendStore(Reg.T0, (i - 4) * 4, Reg.FP);
+                storeAtFrameOffset(value(arguments.get(i)), (i - 4) * 4);
             }
         }
-
         Integer syscall = runtimeSyscall(call.functionName());
         if (syscall != null) {
-            emit(MipsOpcode.LI, Reg.V0, new Imm(syscall));
+            emit(MipsOpcode.LI, Reg.V0, immediate(syscall));
             emit(MipsOpcode.SYSCALL);
         } else {
-            emit(MipsOpcode.JAL, new LabelRef(call.functionName()));
+            emit(MipsOpcode.JAL, new MirLabel(call.functionName()));
         }
         if (call.result() != null) {
             if (call.result().type() == IrType.I8) {
-                emit(MipsOpcode.ANDI, Reg.V0, Reg.V0, new Imm(0xff));
+                emit(MipsOpcode.ANDI, Reg.V0, Reg.V0, immediate(0xff));
             }
-            storeRegister(call.result(), Reg.V0);
+            emit(MipsOpcode.MOVE, virtual(call.result()), Reg.V0);
         }
     }
 
     private Integer runtimeSyscall(String name) {
         return switch (name) {
             case "put_int" -> 1;
-            case "put_string" -> 4;
+            case "put_str" -> 4;
             case "get_int" -> 5;
             case "get_string" -> 8;
             case "put_char" -> 11;
@@ -560,114 +545,98 @@ public final class MipsGenerator {
 
     private void lowerReturn(IrReturn ret) {
         if (ret.value() != null) {
-            loadOperand(ret.value(), Reg.V0);
+            copyToPhysical(ret.value(), Reg.V0);
         }
         if (function.name().equals("main")) {
-            emit(MipsOpcode.LI, Reg.V0, new Imm(10));
+            emit(MipsOpcode.LI, Reg.V0, immediate(10));
             emit(MipsOpcode.SYSCALL);
-            return;
-        }
-        emit(MipsOpcode.MOVE, MipsInstruction.FrameRole.EPILOGUE, Reg.SP, Reg.FP);
-        if (frame.savedRaOffset >= 0) {
-            appendLoad(Reg.RA, frame.savedRaOffset, Reg.SP);
-        }
-        if (frame.savedFpOffset >= 0) {
-            appendLoad(Reg.FP, frame.savedFpOffset, Reg.SP);
-        }
-        if (frame.frameSize > 0) {
-            appendAddImmediate(Reg.SP, Reg.SP, frame.frameSize);
-        }
-        emit(MipsOpcode.JR, Reg.RA);
-    }
-
-    private void loadOperand(IrValue value, String target) {
-        loadOperand(value, new Reg(target));
-    }
-
-    private void loadOperand(IrValue value, Reg target) {
-        if (value instanceof IrConstant constant) {
-            emit(MipsOpcode.LI, target, new Imm(constant.value()));
-        } else if (value instanceof IrRegister register) {
-            Integer offset = frame.registerOffsets.get(register);
-            if (offset == null) {
-                throw new IllegalStateException("虚拟寄存器没有栈槽 " + register.name());
-            }
-            appendLoad(target, offset, Reg.FP);
-        } else if (value instanceof IrGlobalVariable global) {
-            emit(MipsOpcode.LA, target, new LabelRef(global.name()));
         } else {
-            throw new UnsupportedOperationException("未知操作数 " + value.getClass().getSimpleName());
+            emit(MipsOpcode.JR, Reg.RA);
         }
     }
 
-    private void storeRegister(IrRegister register, String source) {
-        storeRegister(register, new Reg(source));
-    }
-
-    private void storeRegister(IrRegister register, Reg source) {
-        Integer offset = frame.registerOffsets.get(register);
-        if (offset == null) {
-            throw new IllegalStateException("结果寄存器没有栈槽 " + register.name());
+    private RegisterRef value(IrValue value) {
+        if (value instanceof IrRegister register) {
+            return virtual(register);
         }
-        appendStore(source, offset, Reg.FP);
+        if (value instanceof IrConstant constant) {
+            if (constant.value() == 0) {
+                return Reg.ZERO;
+            }
+            VirtualReg result = newVirtual();
+            emit(MipsOpcode.LI, result, immediate(constant.value()));
+            return result;
+        }
+        if (value instanceof IrGlobalVariable global) {
+            VirtualReg result = newVirtual();
+            emit(MipsOpcode.LA, result, new MirLabel(global.name()));
+            return result;
+        }
+        throw new UnsupportedOperationException("未知操作数 " + value.getClass().getSimpleName());
     }
 
-    private boolean fitsImmediate(int value) {
-        return value >= Short.MIN_VALUE && value <= Short.MAX_VALUE;
+    private void copyToVirtual(VirtualReg destination, IrValue value) {
+        if (value instanceof IrConstant constant) {
+            emit(MipsOpcode.LI, destination, immediate(constant.value()));
+        } else if (value instanceof IrGlobalVariable global) {
+            emit(MipsOpcode.LA, destination, new MirLabel(global.name()));
+        } else {
+            RegisterRef source = value(value);
+            if (!destination.equals(source)) {
+                emit(MipsOpcode.MOVE, destination, source);
+            }
+        }
     }
 
-    private void appendAddImmediate(String destination, String base, int offset) {
-        appendAddImmediate(new Reg(destination), new Reg(base), offset);
+    private void copyToPhysical(IrValue value, Reg destination) {
+        if (value instanceof IrConstant constant) {
+            emit(MipsOpcode.LI, destination, immediate(constant.value()));
+        } else if (value instanceof IrGlobalVariable global) {
+            emit(MipsOpcode.LA, destination, new MirLabel(global.name()));
+        } else {
+            emit(MipsOpcode.MOVE, destination, value(value));
+        }
     }
 
-    private void appendAddImmediate(Reg destination, Reg base, int offset) {
+    private void addAddress(VirtualReg destination, RegisterRef base, int offset) {
         if (fitsImmediate(offset)) {
-            emit(MipsOpcode.ADDIU, destination, base, new Imm(offset));
+            emit(MipsOpcode.ADDIU, destination, base, immediate(offset));
             return;
         }
-        Reg temporary = destination.equals(base) ? Reg.T9 : destination;
-        emit(MipsOpcode.LI, temporary, new Imm(offset));
-        emit(MipsOpcode.ADDU, destination, base, temporary);
+        VirtualReg displacement = newVirtual();
+        emit(MipsOpcode.LI, displacement, immediate(offset));
+        emit(MipsOpcode.ADDU, destination, base, displacement);
     }
 
-    private void appendLoad(String target, int offset, String base) {
-        appendLoad(new Reg(target), offset, new Reg(base));
-    }
-
-    private void appendLoad(Reg target, int offset, Reg base) {
+    private void storeAtFrameOffset(RegisterRef value, int offset) {
         if (fitsImmediate(offset)) {
-            emit(MipsOpcode.LW, target, new MemRef(base, offset));
+            emit(MipsOpcode.SW, value, new MirMemRef(Reg.FP, offset));
             return;
         }
-        emit(MipsOpcode.LI, Reg.T9, new Imm(offset));
-        emit(MipsOpcode.ADDU, Reg.T9, base, Reg.T9);
-        emit(MipsOpcode.LW, target, new MemRef(Reg.T9, 0));
+        VirtualReg address = newVirtual();
+        emit(MipsOpcode.LI, address, immediate(offset));
+        emit(MipsOpcode.ADDU, address, Reg.FP, address);
+        emit(MipsOpcode.SW, value, new MirMemRef(address, 0));
     }
 
-    private void appendStore(String source, int offset, String base) {
-        appendStore(new Reg(source), offset, new Reg(base));
+    private VirtualReg virtual(IrRegister register) {
+        return virtualRegisters.computeIfAbsent(register, ignored -> newVirtual());
     }
 
-    private void appendStore(Reg source, int offset, Reg base) {
-        if (fitsImmediate(offset)) {
-            emit(MipsOpcode.SW, source, new MemRef(base, offset));
-            return;
-        }
-        emit(MipsOpcode.LI, Reg.T9, new Imm(offset));
-        emit(MipsOpcode.ADDU, Reg.T9, base, Reg.T9);
-        emit(MipsOpcode.SW, source, new MemRef(Reg.T9, 0));
+    private VirtualReg newVirtual() {
+        return new VirtualReg("%v" + nextVirtual++);
     }
 
-    private void emit(MipsOpcode opcode, MipsOperand... operands) {
-        instructions.add(MipsInstruction.of(opcode, operands));
+    private MirImmediate immediate(int value) {
+        return new MirImmediate(value);
     }
 
-    private void emit(MipsOpcode opcode, MipsInstruction.FrameRole role, MipsOperand... operands) {
-        instructions.add(MipsInstruction.of(opcode, role, operands));
+    private void emit(MipsOpcode opcode, MirOperand... operands) {
+        instructions.add(MirInstruction.of(opcode, operands));
     }
 
-    private Frame buildFrame(IrFunction function) {
-        Frame result = new Frame();
+    private FramePlan buildFrame(IrFunction function) {
+        FramePlan result = new FramePlan();
         int maximumArguments = 0;
         boolean requiresRaSave = false;
         for (IrBasicBlock block : function.basicBlocks()) {
@@ -679,10 +648,6 @@ public final class MipsGenerator {
             }
         }
         int cursor = Math.max(0, maximumArguments - 4) * 4;
-        for (IrRegister parameter : function.parameters()) {
-            result.registerOffsets.put(parameter, cursor);
-            cursor += 4;
-        }
         for (IrBasicBlock block : function.basicBlocks()) {
             for (IrInstruction instruction : block.instructions()) {
                 if (instruction instanceof IrAlloca alloca) {
@@ -690,27 +655,13 @@ public final class MipsGenerator {
                     result.allocaOffsets.put(alloca, cursor);
                     cursor += sizeOf(alloca.allocatedType());
                 }
-                IrRegister register = instruction.definition().orElse(null);
-                if (instruction instanceof IrCompare && fusedBranchComparisons.containsKey(register)) {
-                    continue;
-                }
-                if (register != null && !result.registerOffsets.containsKey(register)) {
-                    cursor = align(cursor, 4);
-                    result.registerOffsets.put(register, cursor);
-                    cursor += 4;
-                }
             }
         }
         cursor = align(cursor, 4);
-        result.savedFpOffset = -1;
-        result.savedRaOffset = -1;
-        if (!function.name().equals("main")) {
-            result.savedFpOffset = cursor;
+        // 固定栈帧以 sp 为基址；只有确实发起调用的函数才需要保存 ra。
+        if (!function.name().equals("main") && requiresRaSave) {
+            result.savedRaOffset = cursor;
             cursor += 4;
-            if (requiresRaSave) {
-                result.savedRaOffset = cursor;
-                cursor += 4;
-            }
         }
         result.frameSize = align(cursor, 8);
         return result;
@@ -740,11 +691,11 @@ public final class MipsGenerator {
         return (value + alignment - 1) / alignment * alignment;
     }
 
-    private String blockLabel(String label) {
-        return function.name() + "__" + label;
+    private boolean fitsImmediate(int value) {
+        return value >= Short.MIN_VALUE && value <= Short.MAX_VALUE;
     }
 
-    private LabelRef blockRef(String label) {
-        return new LabelRef(blockLabel(label));
+    private String blockLabel(String label) {
+        return function.name() + "__" + label;
     }
 }

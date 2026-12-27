@@ -1,7 +1,6 @@
 package opt.ir;
 
 import ir.model.*;
-import opt.OptConfig;
 import opt.OptPass;
 import opt.ir.support.IrTransforms;
 
@@ -11,14 +10,14 @@ import java.util.List;
 import java.util.Set;
 
 // 删除内联后不再被调用的函数定义
-public final class UnusedFunctionEliminationPass implements OptPass<IrModule> {
+public final class UnusedFunctionEliminationPass implements OptPass<IrModule, IrPassContext> {
     @Override
     public String name() {
         return "IR 未使用函数删除";
     }
 
     @Override
-    public IrModule run(IrModule input, OptConfig config) {
+    public IrModule run(IrModule input, IrPassContext context) {
         IrModule result = input;
         while (true) {
             Set<String> called = new HashSet<>();

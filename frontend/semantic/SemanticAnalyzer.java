@@ -2,6 +2,7 @@ package frontend.semantic;
 
 import frontend.error.CompileError;
 import frontend.error.ErrorCode;
+import frontend.lexer.Literals;
 import frontend.lexer.Token;
 import frontend.parser.Node;
 import frontend.parser.NonTerminalNode;
@@ -299,7 +300,7 @@ public final class SemanticAnalyzer {
             ValueType numberType = analyzeNumber(number);
             Token value = number.firstToken();
             int key = value.type() == INTCON
-                    ? Integer.parseInt(value.lexeme()) : decodeChar(value.lexeme());
+                    ? Integer.parseInt(value.lexeme()) : Literals.decodeChar(value.lexeme());
             if (!context.caseKeys.add(key)) {
                 error(start.line(), DUPLICATE_SWITCH_LABEL);
             }
@@ -439,7 +440,6 @@ public final class SemanticAnalyzer {
         defineLib("put_int", FuncType.VOID, List.of(ValueType.INT));
         defineLib("put_char", FuncType.VOID, List.of(ValueType.CHAR));
         defineLib("put_str", FuncType.VOID, List.of(ValueType.CHAR_ARRAY));
-        defineLib("put_string", FuncType.VOID, List.of(ValueType.CHAR_ARRAY));
     }
 
     private void defineLib(String name, FuncType returnType, List<ValueType> params) {
@@ -606,25 +606,6 @@ public final class SemanticAnalyzer {
 
     private BaseType baseType(NonTerminalNode node) {
         return node.firstToken().type() == INTTK ? BaseType.INT : BaseType.CHAR;
-    }
-
-    private char decodeChar(String lexeme) {
-        String inner = lexeme.substring(1, lexeme.length() - 1);
-        if (inner.isEmpty()) {
-            return '\0';
-        }
-        if (inner.length() == 1) {
-            return inner.charAt(0);
-        }
-        return switch (inner.charAt(1)) {
-            case 'n' -> '\n';
-            case 't' -> '\t';
-            case 'r' -> '\r';
-            case '0' -> '\0';
-            case '\\' -> '\\';
-            case '\'' -> '\'';
-            default -> inner.charAt(1);
-        };
     }
 
     private void error(int line, ErrorCode code) {

@@ -3,7 +3,7 @@ package ir.model;
 import java.util.List;
 import java.util.Optional;
 
-public record IrCast(IrRegister result, String opcode,
+public record IrCast(IrRegister result, CastOpcode opcode,
                      IrValue value, IrType targetType) implements IrInstruction {
     @Override
     public Optional<IrRegister> definition() {

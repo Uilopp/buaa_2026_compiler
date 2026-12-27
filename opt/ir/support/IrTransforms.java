@@ -20,14 +20,6 @@ public final class IrTransforms {
         return instruction.withInputs(instruction.inputs().stream().map(mapper).toList());
     }
 
-    public static IrRegister resultOf(IrInstruction instruction) {
-        return instruction.definition().orElse(null);
-    }
-
-    public static boolean hasSideEffects(IrInstruction instruction) {
-        return instruction.hasSideEffects();
-    }
-
     public static IrBasicBlock copyBlock(IrBasicBlock source, List<IrInstruction> instructions) {
         IrBasicBlock result = new IrBasicBlock(source.label());
         for (IrInstruction instruction : instructions) {
@@ -114,24 +106,41 @@ public final class IrTransforms {
         }
     }
 
-    public static boolean sameShape(IrModule left, IrModule right) {
-        if (left.functions().size() != right.functions().size()) {
+    // 只比较基本块顺序和终结边；普通指令改写不影响判断。
+    public static boolean sameControlFlow(IrModule before, IrModule after) {
+        if (before.functions().size() != after.functions().size()) {
             return false;
         }
-        for (int i = 0; i < left.functions().size(); i++) {
-            IrFunction a = left.functions().get(i);
-            IrFunction b = right.functions().get(i);
-            if (a.basicBlocks().size() != b.basicBlocks().size()) {
+        for (int functionIndex = 0; functionIndex < before.functions().size(); functionIndex++) {
+            IrFunction left = before.functions().get(functionIndex);
+            IrFunction right = after.functions().get(functionIndex);
+            if (!left.name().equals(right.name())
+                    || left.basicBlocks().size() != right.basicBlocks().size()) {
                 return false;
             }
-            for (int j = 0; j < a.basicBlocks().size(); j++) {
-                IrBasicBlock x = a.basicBlocks().get(j);
-                IrBasicBlock y = b.basicBlocks().get(j);
-                if (!x.label().equals(y.label()) || !x.instructions().equals(y.instructions())) {
+            for (int blockIndex = 0; blockIndex < left.basicBlocks().size(); blockIndex++) {
+                IrBasicBlock leftBlock = left.basicBlocks().get(blockIndex);
+                IrBasicBlock rightBlock = right.basicBlocks().get(blockIndex);
+                if (!leftBlock.label().equals(rightBlock.label())
+                        || !sameTerminator(leftBlock, rightBlock)) {
                     return false;
                 }
             }
         }
         return true;
     }
+
+    private static boolean sameTerminator(IrBasicBlock left, IrBasicBlock right) {
+        IrInstruction a = left.instructions().get(left.instructions().size() - 1);
+        IrInstruction b = right.instructions().get(right.instructions().size() - 1);
+        if (a instanceof IrBranch leftBranch && b instanceof IrBranch rightBranch) {
+            return leftBranch.trueLabel().equals(rightBranch.trueLabel())
+                    && leftBranch.falseLabel().equals(rightBranch.falseLabel());
+        }
+        if (a instanceof IrJump leftJump && b instanceof IrJump rightJump) {
+            return leftJump.targetLabel().equals(rightJump.targetLabel());
+        }
+        return a.getClass().equals(b.getClass());
+    }
+
 }

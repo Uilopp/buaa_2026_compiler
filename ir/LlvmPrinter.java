@@ -92,19 +92,19 @@ public final class LlvmPrinter {
                     .append(' ').append(store.pointer().reference());
         } else if (instruction instanceof IrBinary binary) {
             output.append(binary.result().reference()).append(" = ")
-                    .append(binary.opcode()).append(' ')
+                    .append(binary.opcode().text()).append(' ')
                     .append(binary.left().type().llvmName()).append(' ')
                     .append(binary.left().reference()).append(", ")
                     .append(binary.right().reference());
         } else if (instruction instanceof IrCompare compare) {
             output.append(compare.result().reference()).append(" = icmp ")
-                    .append(compare.predicate()).append(' ')
+                    .append(compare.predicate().text()).append(' ')
                     .append(compare.left().type().llvmName()).append(' ')
                     .append(compare.left().reference()).append(", ")
                     .append(compare.right().reference());
         } else if (instruction instanceof IrCast cast) {
             output.append(cast.result().reference()).append(" = ")
-                    .append(cast.opcode()).append(' ')
+                    .append(cast.opcode().text()).append(' ')
                     .append(cast.value().type().llvmName()).append(' ')
                     .append(cast.value().reference()).append(" to ")
                     .append(cast.targetType().llvmName());

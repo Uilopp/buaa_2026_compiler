@@ -3,7 +3,6 @@ package opt.ir;
 import ir.model.*;
 import opt.OptConfig;
 import opt.OptFlag;
-import opt.OptPass;
 import opt.ir.support.ControlFlowAnalysis;
 import opt.ir.support.FunctionModRefAnalysis;
 import opt.ir.support.IrTransforms;
@@ -15,19 +14,26 @@ import java.util.List;
 import java.util.Map;
 
 // 基于支配树的全局值编号 复用支配点已经计算的纯表达式与纯函数调用
-public final class GlobalValueNumberingPass implements OptPass<IrModule> {
+public final class GlobalValueNumberingPass implements IrPass {
+
+    @Override
+    public boolean preservesControlFlow(IrModule before, IrModule after, IrPassContext context) {
+        return true;
+    }
     @Override
     public String name() {
         return "IR 全局值编号";
     }
 
     @Override
-    public IrModule run(IrModule input, OptConfig config) {
+    public IrModule run(IrModule input, IrPassContext context) {
+        OptConfig config = context.config();
         FunctionModRefAnalysis modRef = config.enabled(OptFlag.IR_PURE_CALL_OPTIMIZATION)
-                ? config.analyses().modRef(input) : null;
+                ? context.analyses().modRef(input) : null;
         List<IrFunction> functions = new ArrayList<>();
+        boolean moduleChanged = false;
         for (IrFunction function : input.functions()) {
-            ControlFlowAnalysis cfg = config.analyses().cfg(function);
+            ControlFlowAnalysis cfg = context.analyses().cfg(function);
             List<List<Integer>> children = new ArrayList<>();
             for (int i = 0; i < function.basicBlocks().size(); i++) {
                 children.add(new ArrayList<>());
@@ -39,34 +45,43 @@ public final class GlobalValueNumberingPass implements OptPass<IrModule> {
                 }
             }
             List<IrBasicBlock> blocks = new ArrayList<>(function.basicBlocks());
-            if (!blocks.isEmpty()) {
-                eliminate(0, children, new HashMap<>(), blocks, modRef);
+            boolean functionChanged = !blocks.isEmpty()
+                    && eliminate(0, children, new HashMap<>(), blocks, modRef);
+            if (functionChanged) {
+                functions.add(IrTransforms.copyFunction(function, blocks));
+                moduleChanged = true;
+            } else {
+                functions.add(function);
             }
-            functions.add(IrTransforms.copyFunction(function, blocks));
         }
-        return IrTransforms.copyModule(input, functions);
+        return moduleChanged ? IrTransforms.copyModule(input, functions) : input;
     }
 
-    private void eliminate(int block, List<List<Integer>> children,
+    private boolean eliminate(int block, List<List<Integer>> children,
                            Map<PureExpressions.Key, IrRegister> inherited,
                            List<IrBasicBlock> blocks, FunctionModRefAnalysis modRef) {
         Map<PureExpressions.Key, IrRegister> available = new HashMap<>(inherited);
         IrBasicBlock source = blocks.get(block);
         List<IrInstruction> instructions = new ArrayList<>();
+        boolean changed = false;
         for (IrInstruction instruction : source.instructions()) {
             PureExpressions.Key key = PureExpressions.of(instruction, modRef);
             if (key == null) {
                 instructions.add(instruction);
             } else if (available.containsKey(key)) {
-                instructions.add(new IrMove(IrTransforms.resultOf(instruction), available.get(key)));
+                instructions.add(new IrMove(instruction.definition().orElse(null), available.get(key)));
+                changed = true;
             } else {
-                available.put(key, IrTransforms.resultOf(instruction));
+                available.put(key, instruction.definition().orElse(null));
                 instructions.add(instruction);
             }
         }
-        blocks.set(block, IrTransforms.copyBlock(source, instructions));
-        for (int child : children.get(block)) {
-            eliminate(child, children, available, blocks, modRef);
+        if (changed) {
+            blocks.set(block, IrTransforms.copyBlock(source, instructions));
         }
+        for (int child : children.get(block)) {
+            changed |= eliminate(child, children, available, blocks, modRef);
+        }
+        return changed;
     }
 }

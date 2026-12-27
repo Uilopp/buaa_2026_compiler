@@ -3,7 +3,7 @@ package ir.model;
 import java.util.List;
 import java.util.Optional;
 
-public record IrCompare(IrRegister result, String predicate,
+public record IrCompare(IrRegister result, ComparePredicate predicate,
                         IrValue left, IrValue right) implements IrInstruction {
     @Override
     public Optional<IrRegister> definition() {
