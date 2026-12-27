@@ -52,13 +52,16 @@ public final class LlvmIrGenerator {
         }
     }
 
+    // break 总作用于栈顶控制结构；switch 没有 continue 目标，因此 continue 会继续向外层循环查找。
+    private record LoopTargets(String breakLabel, String continueLabel) {
+    }
+
     private ConstantEvaluator constantEvaluator;
     private final Map<String, FunctionInfo> runtimeFunctions = new LinkedHashMap<>();
     private final Map<Symbol.Function, FunctionInfo> functionInfos = new IdentityHashMap<>();
     private final Map<NonTerminalNode, FunctionInfo> functionDefinitions = new IdentityHashMap<>();
     private final Map<Symbol.Variable, VariableBinding> variableBindings = new IdentityHashMap<>();
-    private final Deque<String> breakTargets = new ArrayDeque<>();
-    private final Deque<String> continueTargets = new ArrayDeque<>();
+    private final Deque<LoopTargets> loopTargets = new ArrayDeque<>();
     private final Set<String> usedGlobalNames = new HashSet<>();
 
     private IrModule module;
@@ -82,6 +85,7 @@ public final class LlvmIrGenerator {
         functionDefinitions.clear();
         variableBindings.clear();
         usedGlobalNames.clear();
+        loopTargets.clear();
         reserveSourceNames(root);
         registerRuntimeFunctions();
         registerSourceFunctions(root);
@@ -347,11 +351,11 @@ public final class LlvmIrGenerator {
     private void generateStatement(NonTerminalNode statement) {
         ensureOpenBlock();
         if (statement.token(BREAKTK) != null) {
-            emit(new IrJump(breakTargets.peek()));
+            emit(new IrJump(loopTargets.peek().breakLabel()));
             return;
         }
         if (statement.token(CONTINUETK) != null) {
-            emit(new IrJump(continueTargets.peek()));
+            emit(new IrJump(nearestContinueTarget()));
             return;
         }
         if (statement.token(RETURNTK) != null) {
@@ -421,11 +425,12 @@ public final class LlvmIrGenerator {
         generateCondition(statement.children(COND).get(0), bodyBlock, endBlock);
 
         currentBlock = bodyBlock;
-        breakTargets.push(endBlock.label());
-        continueTargets.push(conditionBlock.label());
-        generateStatement(statement.children(STMT).get(0));
-        continueTargets.pop();
-        breakTargets.pop();
+        loopTargets.push(new LoopTargets(endBlock.label(), conditionBlock.label()));
+        try {
+            generateStatement(statement.children(STMT).get(0));
+        } finally {
+            loopTargets.pop();
+        }
         terminateWithJump(conditionBlock.label());
         currentBlock = endBlock;
     }
@@ -468,16 +473,28 @@ public final class LlvmIrGenerator {
         }
         terminateWithJump(defaultTarget);
 
-        breakTargets.push(endBlock.label());
-        for (int i = 0; i < cases.size(); i++) {
-            currentBlock = bodies.get(i);
-            for (NonTerminalNode caseStatement : cases.get(i).children(STMT)) {
-                generateStatement(caseStatement);
+        loopTargets.push(new LoopTargets(endBlock.label(), null));
+        try {
+            for (int i = 0; i < cases.size(); i++) {
+                currentBlock = bodies.get(i);
+                for (NonTerminalNode caseStatement : cases.get(i).children(STMT)) {
+                    generateStatement(caseStatement);
+                }
+                terminateWithJump(i + 1 < bodies.size() ? bodies.get(i + 1).label() : endBlock.label());
             }
-            terminateWithJump(i + 1 < bodies.size() ? bodies.get(i + 1).label() : endBlock.label());
+        } finally {
+            loopTargets.pop();
         }
-        breakTargets.pop();
         currentBlock = endBlock;
+    }
+
+    private String nearestContinueTarget() {
+        for (LoopTargets targets : loopTargets) {
+            if (targets.continueLabel() != null) {
+                return targets.continueLabel();
+            }
+        }
+        throw new IllegalStateException("continue 不在循环内");
     }
 
     private void generatePrintf(NonTerminalNode statement) {
