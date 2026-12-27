@@ -515,7 +515,7 @@ public final class LlvmIrGenerator {
                 String function = switch (specifier) {
                     case 'd' -> "put_int";
                     case 'c' -> "put_char";
-                    case 's' -> "put_str";
+                    case 's' -> "put_string";
                     default -> throw new IllegalArgumentException("未知 printf 格式 %" + specifier);
                 };
                 emitCall(runtimeFunctions.get(function), List.of(arguments.get(argumentIndex++)));
@@ -544,7 +544,7 @@ public final class LlvmIrGenerator {
         module.addGlobal(string);
         IrValue address = emitGep(string.valueType(), string,
                 List.of(IrConstant.zero(IrType.I32), IrConstant.zero(IrType.I32)), IrType.I8);
-        emitCall(runtimeFunctions.get("put_str"), List.of(address));
+        emitCall(runtimeFunctions.get("put_string"), List.of(address));
         literal.setLength(0);
     }
 

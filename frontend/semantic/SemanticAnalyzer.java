@@ -439,7 +439,7 @@ public final class SemanticAnalyzer {
         defineLib("get_string", FuncType.VOID, List.of(ValueType.CHAR_ARRAY, ValueType.INT));
         defineLib("put_int", FuncType.VOID, List.of(ValueType.INT));
         defineLib("put_char", FuncType.VOID, List.of(ValueType.CHAR));
-        defineLib("put_str", FuncType.VOID, List.of(ValueType.CHAR_ARRAY));
+        defineLib("put_string", FuncType.VOID, List.of(ValueType.CHAR_ARRAY));
     }
 
     private void defineLib(String name, FuncType returnType, List<ValueType> params) {

@@ -534,7 +534,7 @@ public final class MipsGenerator {
     private Integer runtimeSyscall(String name) {
         return switch (name) {
             case "put_int" -> 1;
-            case "put_str" -> 4;
+            case "put_string" -> 4;
             case "get_int" -> 5;
             case "get_string" -> 8;
             case "put_char" -> 11;

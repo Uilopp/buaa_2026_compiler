@@ -17,7 +17,7 @@ public final class RuntimeLibrary {
         register("get_string", IrType.VOID, IrType.pointerTo(IrType.I8), IrType.I32);
         register("put_int", IrType.VOID, IrType.I32);
         register("put_char", IrType.VOID, IrType.I8);
-        register("put_str", IrType.VOID, IrType.pointerTo(IrType.I8));
+        register("put_string", IrType.VOID, IrType.pointerTo(IrType.I8));
     }
 
     private RuntimeLibrary() {
